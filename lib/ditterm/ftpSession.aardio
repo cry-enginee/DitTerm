@@ -1,0 +1,140 @@
+// DIT DitTerm Protocol: FTP / FTPS File Browser Session (based on DIT inet.ftp + Vault credential resolution)
+
+import inet.ftp;
+import base64;
+import ditterm.store;
+import ditterm.sshSession;
+
+namespace ditterm;
+
+var normalizeFtpDir = function(p) {
+    var s = ..string.trim(tostring(p : "/"));
+    s = ..string.replace(s, "\\", "/");
+    if(#s == 0) return "/";
+    if(s[1] != '/'#) s = "/" ++ s;
+    if(#s > 1 && ..string.endsWith(s, "/")) s = ..string.slice(s, 1, #s - 1);
+    return s;
+};
+
+var joinFtpPath = function(dir, name) {
+    var d = normalizeFtpDir(dir);
+    if(d == "/") return "/" ++ name;
+    return d ++ "/" ++ name;
+};
+
+class ftpSession {
+    ctor(opts) {
+        this.opts = ..ditterm.sshSession.resolveAuthOptions(opts : {});
+        this.ftp = null;
+        this.cwd = "/";
+        this.homeDir = "/";
+        this.connected = false;
+    };
+
+    connect = function() {
+        var o = this.opts;
+        var host = ..string.trim(tostring(o.host : ""));
+        var port = tonumber(o.port) : 21;
+        var user = ..string.trim(tostring(o.user : "anonymous"));
+        var pass = tostring(o.password : "anonymous@ditterm");
+        var pasv = (o.passive !== false);
+        if(#host == 0) return false, "FTP 主机地址不能为空";
+
+        var cli, err = ..inet.ftp(host, user, pass, port, pasv);
+        if(!cli) return false, err : ("连接 FTP 失败 (" ++ host ++ ":" ++ tostring(port) ++ ")");
+
+        this.ftp = cli;
+        this.connected = true;
+        var cur = cli.getCurDir();
+        this.homeDir = normalizeFtpDir(cur : "/");
+        this.cwd = this.homeDir;
+        return true, this.cwd;
+    };
+
+    listdir = function(path) {
+        if(!this.connected || !this.ftp) return null, "FTP 未连接";
+        var target = normalizeFtpDir(path : this.cwd);
+        var items = {};
+
+        for dirName, fileName, findData, rootDir in this.ftp.eachDir(target, "*") {
+            if(!fileName) {
+                if(dirName == "." || dirName == "..") continue;
+                ..table.push(items, {
+                    name = dirName;
+                    path = joinFtpPath(target, dirName);
+                    size = 0;
+                    mode = "dir";
+                    isDir = true;
+                    isFile = false;
+                    isSymlink = false;
+                });
+            } else {
+                var sz = 0;
+                if(findData) {
+                    var hi = findData.nFileSizeHigh : 0;
+                    var lo = findData.nFileSizeLow : 0;
+                    sz = hi * 4294967296 + lo;
+                }
+                ..table.push(items, {
+                    name = fileName;
+                    path = joinFtpPath(target, fileName);
+                    size = sz;
+                    mode = "file";
+                    isDir = false;
+                    isFile = true;
+                    isSymlink = false;
+                });
+            }
+        }
+        this.cwd = target;
+        return { cwd = target; homeDir = this.homeDir; items = items };
+    };
+
+    mkdir = function(path) {
+        if(!this.connected || !this.ftp) return false, "FTP 未连接";
+        var ok = this.ftp.createDir(path);
+        return ok ? true : false, ok ? null : "创建目录失败";
+    };
+
+    rename = function(oldPath, newPath) {
+        if(!this.connected || !this.ftp) return false, "FTP 未连接";
+        var ok = this.ftp.rename(oldPath, newPath);
+        return ok ? true : false, ok ? null : "重命名失败";
+    };
+
+    remove = function(path, isDir) {
+        if(!this.connected || !this.ftp) return false, "FTP 未连接";
+        var ok = isDir ? this.ftp.deleteDir(path) : this.ftp.delete(path);
+        return ok ? true : false, ok ? null : "删除失败（如目录非空请先清空）";
+    };
+
+    uploadLocal = function(localPath, remotePath) {
+        if(!this.connected || !this.ftp) return false, "FTP 未连接";
+        var ok, err = this.ftp.upload(localPath, remotePath, 2/*BINARY*/);
+        return ok ? true : false, err;
+    };
+
+    uploadB64 = function(remotePath, b64Content) {
+        if(!this.connected || !this.ftp) return false, "FTP 未连接";
+        var tmpDir = ..io.joinpath(..ditterm.store.getDataDir(), "tmp");
+        ..io.createDir(tmpDir);
+        var tmpFile = ..io.joinpath(tmpDir, "ftp_up_" ++ tostring(..time.tick()) ++ ".bin");
+        var raw = b64Content ? ..base64.decode(b64Content) : "";
+        ..string.save(tmpFile, raw);
+        var ok, err = this.ftp.upload(tmpFile, remotePath, 2/*BINARY*/);
+        ..io.remove(tmpFile);
+        return ok ? true : false, ok ? #raw : (err : "FTP 上传失败");
+    };
+
+    downloadLocal = function(remotePath, localPath) {
+        if(!this.connected || !this.ftp) return false, "FTP 未连接";
+        var ok = this.ftp.download(localPath, remotePath, false, 2/*BINARY*/);
+        return ok ? true : false, ok ? null : "FTP 下载失败";
+    };
+
+    close = function() {
+        this.connected = false;
+        try { if(this.ftp) this.ftp.close(); } catch(e) {}
+        this.ftp = null;
+    };
+}

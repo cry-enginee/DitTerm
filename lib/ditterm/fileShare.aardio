@@ -1,0 +1,436 @@
+// DIT DitTerm Built-In Temporary HTTP + WebDAV File Sharing Server (F8.1)
+// Powered by hpsocket.httpServer; supports browser directory listing, curl/wget downloads, uploads & WebDAV (PROPFIND/MKCOL/PUT/DELETE).
+
+import hpsocket.httpServer;
+import fsys;
+import fsys.mime;
+import base64;
+import inet.url;
+import inet.adapterInfo;
+
+namespace ditterm;
+
+var _hp = ..hpsocket;
+var RESERVED_WIN_DEV = {
+    con = true; prn = true; aux = true; nul = true;
+    com1 = true; com2 = true; com3 = true; com4 = true; com5 = true; com6 = true; com7 = true; com8 = true; com9 = true;
+    lpt1 = true; lpt2 = true; lpt3 = true; lpt4 = true; lpt5 = true; lpt6 = true; lpt7 = true; lpt8 = true; lpt9 = true;
+};
+var MAX_SERVE_MEM_BYTES = 128 * 1024 * 1024; // 128 MB in-memory cap to prevent OOM DoS
+
+var timingSafeEqual = function(a, b) {
+    a = tostring(a : "");
+    b = tostring(b : "");
+    if(#a == 0 || #a != #b) return false;
+    var diff = 0;
+    for(i = 1; #a; 1) {
+        diff = diff | ((a[i] & 0xFF) ^ (b[i] & 0xFF));
+    }
+    return diff == 0;
+};
+
+var escXml = function(s) {
+    return ..string.replace(tostring(s : ""), '[&<>"]', {
+        ["&"] = "&amp;";
+        ["<"] = "&lt;";
+        [">"] = "&gt;";
+        ['"'] = "&quot;";
+    });
+};
+
+var urlDecodePath = function(p) {
+    p = tostring(p : "/");
+    p = ..string.replace(p, "[%]([0-9A-Fa-f][0-9A-Fa-f])", function(hex) {
+        return ..string.pack(tonumber(hex, 16));
+    });
+    return p;
+};
+
+var urlEncodeSeg = function(seg) {
+    var out = {};
+    for(i = 1; #seg; 1) {
+        var b = seg[i];
+        if((b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39)
+            || b == 0x2D || b == 0x5F || b == 0x2E || b == 0x7E) {
+            ..table.push(out, ..string.pack(b));
+        } else {
+            ..table.push(out, ..string.format("%%%02X", b));
+        }
+    }
+    return ..string.join(out, "");
+};
+
+var humanBytes = function(n) {
+    n = tonumber(n) : 0;
+    if(n < 1024) return tostring(n) ++ " B";
+    if(n < 1048576) return ..string.format("%.1f KB", n / 1024.0);
+    if(n < 1073741824) return ..string.format("%.1f MB", n / 1048576.0);
+    return ..string.format("%.2f GB", n / 1073741824.0);
+};
+
+var getLanIps = function() {
+    var ips = {};
+    try {
+        for adpt in ..inet.adapterInfo.each() {
+            if(!adpt.operStatusUp) continue;
+            for addr, str in adpt.eachUnicastAddress() {
+                if(str && ..string.match(str, "^\d+\.\d+\.\d+\.\d+$") && str != "127.0.0.1") {
+                    ..table.push(ips, str);
+                }
+            }
+        }
+    } catch(e) {}
+    return ips;
+};
+
+class fileShareServer {
+    ctor() {
+        this.srv = null;
+        this.running = false;
+        this.rootDir = ..io.fullpath(".");
+        this.bindIp = "0.0.0.0";
+        this.port = 0;
+        this.readOnly = true;
+        this.username = "";
+        this.password = "";
+        this.requests = 0;
+        this.bytesSent = 0;
+        this.bytesRecv = 0;
+    };
+
+    getStatus = function() {
+        var urls = {};
+        if(this.running && this.port > 0) {
+            ..table.push(urls, "http://127.0.0.1:" ++ tostring(this.port) ++ "/");
+            if(this.bindIp == "0.0.0.0") {
+                var lans = getLanIps();
+                for(i = 1; #lans; 1) {
+                    ..table.push(urls, "http://" ++ lans[i] ++ ":" ++ tostring(this.port) ++ "/");
+                }
+            } elseif(this.bindIp != "127.0.0.1") {
+                ..table.push(urls, "http://" ++ this.bindIp ++ ":" ++ tostring(this.port) ++ "/");
+            }
+        }
+        return {
+            running = this.running;
+            rootDir = this.rootDir;
+            bindIp = this.bindIp;
+            port = this.port;
+            readOnly = this.readOnly;
+            hasAuth = (#this.username > 0 || #this.password > 0);
+            urls = urls;
+            requests = this.requests;
+            bytesSent = this.bytesSent;
+            bytesRecv = this.bytesRecv;
+        };
+    };
+
+    _resolveSafe = function(urlPath) {
+        var raw = tostring(urlPath : "/");
+        var q = ..string.indexOf(raw, "?");
+        if(q) raw = ..string.slice(raw, 1, q - 1);
+
+        var dec = urlDecodePath(raw);
+        // Reject NUL byte, Windows drive/ADS colon, control chars & illegal filename chars
+        if(..string.indexOf(dec, '\0') !== null || ..string.indexOf(dec, ":") !== null) {
+            return null, null, "illegal path character";
+        }
+        for(i = 1; #dec; 1) {
+            var b = dec[i] & 0xFF;
+            if(b < 0x20 || b == 0x22 || b == 0x2A || b == 0x3C || b == 0x3E || b == 0x3F || b == 0x7C) {
+                return null, null, "illegal path character";
+            }
+        }
+        dec = ..string.replace(dec, "\\", "/");
+        var parts = {};
+        for seg in ..string.gmatch(dec, "[^/]+") {
+            if(seg == "." || seg == "") continue;
+            if(seg == "..") {
+                if(#parts > 0) ..table.pop(parts);
+            } else {
+                var dot = ..string.indexOf(seg, ".");
+                var stem = ..string.lower(dot ? ..string.slice(seg, 1, dot - 1) : seg);
+                if(RESERVED_WIN_DEV[stem]) {
+                    return null, null, "reserved device name";
+                }
+                ..table.push(parts, seg);
+            }
+        }
+        var rootFull = ..string.trimright(..io.fullpath(this.rootDir), '\\');
+        var rel = (#parts > 0) ? ..string.join(parts, '\\') : "";
+        var relUrl = "/" ++ ..string.join(parts, "/");
+        var full = (#rel > 0) ? ..io.fullpath(..io.joinpath(rootFull, rel)) : rootFull;
+
+        var rootLower = ..string.lower(rootFull);
+        var fullLower = ..string.lower(full);
+        if(fullLower != rootLower && !..string.startsWith(fullLower, rootLower ++ '\\')) {
+            return null, null, "path escaped root";
+        }
+        return full, relUrl, parts;
+    };
+
+    _checkAuth = function(srv, cid, req) {
+        if(#this.username == 0 && #this.password == 0) return true;
+        var auth = req.headers["authorization"] : "";
+        if(..string.startsWith(..string.lower(auth), "basic ")) {
+            var dec = ..base64.decode(..string.slice(auth, 7));
+            var expect = this.username ++ ":" ++ this.password;
+            if(dec && timingSafeEqual(dec, expect)) return true;
+        }
+        srv.sendResponse(cid, "Authentication Required", {
+            ["WWW-Authenticate"] = 'Basic realm="DitTerm File Share"';
+        }, 401, "Unauthorized");
+        return false;
+    };
+
+    _renderDirHtml = function(fullDir, relUrl, req) {
+        var hostHdr = req.headers["host"] : ("127.0.0.1:" ++ tostring(this.port));
+        var rows = {};
+        if(relUrl != "/") {
+            ..table.push(rows, '<tr><td>📁 <a href="../">../ (Parent)</a></td><td>-</td><td></td></tr>');
+        }
+        ..fsys.enum(fullDir, "*.*", function(dirName, fileName, childFull) {
+            if(dirName && !fileName) {
+                var href = urlEncodeSeg(dirName) ++ "/";
+                ..table.push(rows, '<tr><td>📁 <a href="' ++ href ++ '">' ++ escXml(dirName) ++ '/</a></td><td>DIR</td><td></td></tr>');
+            } elseif(fileName) {
+                var sz = ..io.getSize(childFull) : 0;
+                var href = urlEncodeSeg(fileName);
+                var curlHint = "curl -O http://" ++ escXml(hostHdr) ++ escXml((relUrl == "/" ? "" : relUrl) ++ "/" ++ href);
+                ..table.push(rows, '<tr><td>📄 <a href="' ++ href ++ '">' ++ escXml(fileName) ++ '</a></td><td>'
+                    ++ humanBytes(sz) ++ '</td><td><code>' ++ curlHint ++ '</code></td></tr>');
+            }
+        }, false);
+
+        var uploadHtml = "";
+        if(!this.readOnly) {
+            uploadHtml = '<div class="up-box"><b>上传文件到此目录：</b>'
+                ++ '<input type="file" id="upFile" /> <button onclick="doUpload()">PUT 上传</button> '
+                ++ '<span id="upMsg"></span></div>'
+                ++ '<script>async function doUpload(){const f=document.getElementById("upFile").files[0];if(!f)return;'
+                ++ 'document.getElementById("upMsg").textContent="Uploading...";'
+                ++ 'const r=await fetch(encodeURIComponent(f.name),{method:"PUT",body:f});'
+                ++ 'if(r.ok){location.reload();}else{document.getElementById("upMsg").textContent="Error "+r.status;}}</script>';
+        }
+
+        return '<!DOCTYPE html><html><head><meta charset="utf-8"><title>DitTerm Share: ' ++ escXml(relUrl) ++ '</title>'
+            ++ '<style>body{background:#12161d;color:#e2e8f0;font-family:Segoe UI,Consolas,sans-serif;padding:24px;max-width:980px;margin:auto;}'
+            ++ 'h2{color:#60a5fa;margin-bottom:8px;}table{width:100%;border-collapse:collapse;margin-top:14px;}'
+            ++ 'th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #263042;font-size:13px;}'
+            ++ 'a{color:#93c5fd;text-decoration:none;}a:hover{text-decoration:underline;}'
+            ++ 'code{color:#94a3b8;font-size:11.5px;}.up-box{padding:10px 12px;background:#1b2230;border:1px solid #2d384d;border-radius:6px;margin-top:10px;}</style>'
+            ++ '</head><body><h2>📂 DitTerm HTTP/WebDAV Share — ' ++ escXml(relUrl) ++ '</h2>'
+            ++ '<div style="color:#8b9bb4;font-size:12px;">目录: ' ++ escXml(this.rootDir) ++ ' | 模式: ' ++ (this.readOnly ? "只读" : "读写 (支持 WebDAV / PUT 上传)") ++ '</div>'
+            ++ uploadHtml
+            ++ '<table><thead><tr><th>名称</th><th>大小</th><th>命令行拉取</th></tr></thead><tbody>'
+            ++ ..string.join(rows, '\n')
+            ++ '</tbody></table></body></html>';
+    };
+
+    _handlePropfind = function(srv, cid, fullPath, relUrl, req) {
+        var depth = req.headers["depth"] : "1";
+        var responses = {};
+        var addResp = function(href, isDir, size) {
+            var rtype = isDir ? "<D:resourcetype><D:collection/></D:resourcetype>" : "<D:resourcetype/>";
+            var clen = isDir ? "" : ("<D:getcontentlength>" ++ tostring(size : 0) ++ "</D:getcontentlength>");
+            ..table.push(responses,
+                '<D:response><D:href>' ++ escXml(href) ++ '</D:href><D:propstat><D:prop>'
+                ++ rtype ++ clen
+                ++ '</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>'
+            );
+        };
+
+        var isDir = ..fsys.isDir(fullPath);
+        addResp(isDir && !..string.endsWith(relUrl, "/") ? (relUrl ++ "/") : relUrl, isDir, ..io.getSize(fullPath) : 0);
+
+        if(isDir && depth != "0") {
+            var baseHref = (relUrl == "/") ? "/" : (relUrl ++ "/");
+            ..fsys.enum(fullPath, "*.*", function(dirName, fileName, childFull) {
+                if(dirName && !fileName) {
+                    addResp(baseHref ++ urlEncodeSeg(dirName) ++ "/", true, 0);
+                } elseif(fileName) {
+                    addResp(baseHref ++ urlEncodeSeg(fileName), false, ..io.getSize(childFull) : 0);
+                }
+            }, false);
+        }
+
+        var xml = '<?xml version="1.0" encoding="utf-8"?>\n'
+            ++ '<D:multistatus xmlns:D="DAV:">\n'
+            ++ ..string.join(responses, '\n')
+            ++ '\n</D:multistatus>';
+        srv.sendResponse(cid, xml, { ["Content-Type"] = "application/xml; charset=utf-8" }, 207, "Multi-Status");
+    };
+
+    start = function(opts) {
+        opts = opts : {};
+        this.stop();
+
+        var root = ..string.trim(tostring(opts.rootDir : "."));
+        if(#root == 0) root = ".";
+        root = ..io.fullpath(root);
+        if(!..fsys.isDir(root)) {
+            return false, "共享目录不存在: " ++ root;
+        }
+
+        this.rootDir = root;
+        this.bindIp = (opts.bindIp && #..string.trim(opts.bindIp) > 0) ? ..string.trim(opts.bindIp) : "0.0.0.0";
+        this.port = (opts.port !== null && opts.port !== "") ? tonumber(opts.port) : 8088;
+        this.readOnly = (opts.readOnly !== false);
+        this.username = tostring(opts.username : "");
+        this.password = tostring(opts.password : "");
+        this.requests = 0;
+        this.bytesSent = 0;
+        this.bytesRecv = 0;
+
+        var fs = this;
+        var srv = ..hpsocket.httpServer({
+            maxHeaderBytes = 65536;
+            maxBodyBytes = 64 * 1024 * 1024;
+        });
+
+        srv.onRequest = function(s, cid, req) {
+            fs.requests += 1;
+            if(!fs._checkAuth(s, cid, req)) return _hp.HR_OK;
+
+            var m = ..string.upper(req.method : "GET");
+            if(m == "OPTIONS") {
+                s.sendResponse(cid, "", {
+                    ["DAV"] = "1";
+                    ["Allow"] = "OPTIONS, GET, HEAD, PROPFIND, PUT, DELETE, MKCOL";
+                    ["MS-Author-Via"] = "DAV";
+                }, 200, "OK");
+                return _hp.HR_OK;
+            }
+
+            var fullPath, relUrl = fs._resolveSafe(req.path);
+            if(!fullPath) {
+                s.sendResponse(cid, "Forbidden", null, 403, "Forbidden");
+                return _hp.HR_OK;
+            }
+
+            if(m == "PROPFIND") {
+                if(!..io.exist(fullPath) && !..fsys.isDir(fullPath)) {
+                    s.sendResponse(cid, "Not Found", null, 404, "Not Found");
+                    return _hp.HR_OK;
+                }
+                fs._handlePropfind(s, cid, fullPath, relUrl, req);
+                return _hp.HR_OK;
+            }
+
+            if(m == "GET" || m == "HEAD") {
+                if(!..io.exist(fullPath) && !..fsys.isDir(fullPath)) {
+                    s.sendResponse(cid, "Not Found", null, 404, "Not Found");
+                    return _hp.HR_OK;
+                }
+                if(..fsys.isDir(fullPath)) {
+                    var html = (m == "HEAD") ? "" : fs._renderDirHtml(fullPath, relUrl, req);
+                    fs.bytesSent += #html;
+                    s.sendResponse(cid, html, {
+                        ["Content-Type"] = "text/html; charset=utf-8";
+                        ["X-Content-Type-Options"] = "nosniff";
+                    }, 200, "OK");
+                    return _hp.HR_OK;
+                }
+                var mime = ..fsys.mime.fromFile(fullPath) : "application/octet-stream";
+                var fsize = ..io.getSize(fullPath);
+                if(fsize === null || fsize < 0) {
+                    s.sendResponse(cid, "Read Error", null, 500, "Internal Server Error");
+                    return _hp.HR_OK;
+                }
+                if(m == "HEAD") {
+                    s.sendResponse(cid, "", {
+                        ["Content-Type"] = mime;
+                        ["Content-Length"] = tostring(fsize);
+                        ["X-Content-Type-Options"] = "nosniff";
+                    }, 200, "OK");
+                    return _hp.HR_OK;
+                }
+                if(fsize > MAX_SERVE_MEM_BYTES) {
+                    s.sendResponse(cid, "File exceeds 128 MB HTTP share buffer limit", null, 413, "Payload Too Large");
+                    return _hp.HR_OK;
+                }
+                var data = ..string.load(fullPath);
+                if(data === null) {
+                    s.sendResponse(cid, "Read Error", null, 500, "Internal Server Error");
+                    return _hp.HR_OK;
+                }
+                fs.bytesSent += #data;
+                s.sendResponse(cid, data, {
+                    ["Content-Type"] = mime;
+                    ["Content-Length"] = tostring(#data);
+                    ["X-Content-Type-Options"] = "nosniff";
+                }, 200, "OK");
+                return _hp.HR_OK;
+            }
+
+            // Write methods (PUT / MKCOL / DELETE)
+            if(fs.readOnly) {
+                s.sendResponse(cid, "Forbidden (Read-Only Share)", null, 403, "Forbidden");
+                return _hp.HR_OK;
+            }
+
+            // DT-03: Never allow PUT / MKCOL / DELETE directly against the share root directory
+            var rootNorm = ..string.lower(..string.trimright(..io.fullpath(fs.rootDir), '\\'));
+            if(relUrl == "/" || ..string.lower(fullPath) == rootNorm) {
+                s.sendResponse(cid, "Forbidden (Cannot modify share root)", null, 403, "Forbidden");
+                return _hp.HR_OK;
+            }
+
+            if(m == "PUT") {
+                var body = req.body : "";
+                var existed = ..io.exist(fullPath);
+                var okSave = ..string.save(fullPath, body);
+                if(!okSave) {
+                    s.sendResponse(cid, "Write Failed", null, 500, "Internal Server Error");
+                    return _hp.HR_OK;
+                }
+                fs.bytesRecv += #body;
+                s.sendResponse(cid, "", null, existed ? 204 : 201, existed ? "No Content" : "Created");
+                return _hp.HR_OK;
+            }
+
+            if(m == "MKCOL") {
+                if(..io.exist(fullPath)) {
+                    s.sendResponse(cid, "Already Exists", null, 405, "Method Not Allowed");
+                    return _hp.HR_OK;
+                }
+                var okDir = ..io.createDir(fullPath);
+                s.sendResponse(cid, "", null, okDir ? 201 : 500, okDir ? "Created" : "Error");
+                return _hp.HR_OK;
+            }
+
+            if(m == "DELETE") {
+                if(!..io.exist(fullPath) && !..fsys.isDir(fullPath)) {
+                    s.sendResponse(cid, "Not Found", null, 404, "Not Found");
+                    return _hp.HR_OK;
+                }
+                var okDel = ..fsys.isDir(fullPath) ? ..fsys.delete(fullPath) : ..io.remove(fullPath);
+                s.sendResponse(cid, "", null, okDel ? 204 : 403, okDel ? "No Content" : "Forbidden");
+                return _hp.HR_OK;
+            }
+
+            s.sendResponse(cid, "Method Not Allowed", null, 405, "Method Not Allowed");
+            return _hp.HR_OK;
+        };
+
+        if(!srv.start(this.bindIp, this.port, 128)) {
+            var ec, desc = srv.lasterr();
+            return false, "启动共享服务失败 (" ++ this.bindIp ++ ":" ++ tostring(this.port) ++ "): " ++ tostring(desc : ec);
+        }
+
+        var _, actualPort = srv.getListenAddress();
+        this.srv = srv;
+        this.port = actualPort;
+        this.running = true;
+        return true, this.getStatus();
+    };
+
+    stop = function() {
+        this.running = false;
+        if(this.srv) {
+            try { this.srv.stop(); } catch(e) {}
+            this.srv = null;
+        }
+        return true;
+    };
+}

@@ -1,0 +1,457 @@
+// DIT DitTerm Phase 2 RPC Module: SSH-2, SFTP v3, Remote Editor, Vault, KeyGen, Known Hosts & Importers
+// Registers cleanly onto gateway.extraHandlers so gateway.aardio remains modular.
+
+import base64;
+import ssh.knownHosts;
+import ssh.key;
+import ditterm.store;
+import ditterm.vault;
+import ditterm.keygen;
+import ditterm.importer;
+import ditterm.sshSession;
+import ditterm.sftpSession;
+
+namespace ditterm.phase2;
+
+var _kh = ..ssh.knownHosts;
+
+// Optional native Win32 OpenFileDialog helper for picking SSH private keys or local files
+var openWin32FileDialog = function(title, filterStr) {
+    var comdlg = null;
+    try { comdlg = ..raw.loadDll("Comdlg32.dll"); } catch(e) {}
+    if(!comdlg) return null;
+    var apiGetOpenFileNameW = comdlg.api("GetOpenFileNameW", "bool(struct& ofn)");
+    if(!apiGetOpenFileNameW) return null;
+
+    var fileBuf = ..raw.buffer(2048);
+    // DT-11: Guarantee valid double-NUL-terminated wide string for OPENFILENAMEW.lpstrFilter
+    var rawFilter = (filterStr && #tostring(filterStr) > 0) ? tostring(filterStr) : 'All Files (*.*)\0*.*\0\0';
+    if(..string.indexOf(rawFilter, '\0') === null) {
+        rawFilter = "Files (" ++ rawFilter ++ ')\0' ++ rawFilter ++ '\0\0';
+    }
+    var filterUtf16 = ..string.toUtf16(rawFilter);
+    var filterU = ..raw.buffer(#filterUtf16 + 4, filterUtf16); // extra 4 zero bytes ensure double wide-NUL termination
+    var titleU = ..string.toUtf16(title : "Select File");
+    var ofn = {
+        INT lStructSize;
+        addr hwndOwner = 0;
+        addr hInstance = 0;
+        pointer lpstrFilter = ..raw.toPointer(filterU);
+        pointer lpstrCustomFilter;
+        INT nMaxCustFilter = 0;
+        INT nFilterIndex = 1;
+        pointer lpstrFile = ..raw.toPointer(fileBuf);
+        INT nMaxFile = 1020;
+        pointer lpstrFileTitle;
+        INT nMaxFileTitle = 0;
+        pointer lpstrInitialDir;
+        pointer lpstrTitle = ..raw.toPointer(titleU);
+        INT Flags = 0x00081808; // OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+        WORD nFileOffset = 0;
+        WORD nFileExtension = 0;
+        pointer lpstrDefExt;
+        addr lCustData = 0;
+        pointer lpfnHook;
+        pointer lpTemplateName;
+        pointer pvReserved;
+        INT dwReserved = 0;
+        INT FlagsEx = 0;
+    };
+    ofn.lStructSize = ..raw.sizeof(ofn);
+    var ok;
+    ok, ofn = apiGetOpenFileNameW(ofn);
+    if(!ok) return null;
+    var chosen = ..string.fromUtf16(fileBuf, 65001, -1);
+    return (#chosen > 0) ? chosen : null;
+};
+
+register = function(gw) {
+    // ---- 1. SSH-2 Interactive Session ----
+    gw.registerHandler("ssh.open", function(cid, reqId, p) {
+        var termId = p.termId : ..ditterm.store.newId("term");
+        if(owner.terms[termId]) owner.closeTerm(termId);
+
+        var gwRef = owner;
+        var sshSess = ..ditterm.sshSession({
+            host = p.host;
+            port = p.port : 22;
+            user = p.user : "root";
+            password = p.password;
+            keyFile = p.keyFile;
+            privateKey = p.privateKey;
+            passphrase = p.passphrase;
+            credentialId = p.credentialId;
+            proxy = p.proxy;
+            keepAliveSec = p.keepAliveSec : 30;
+            timeout = p.timeout;
+            startupCmd = p.startupCmd;
+            hostKeyAction = p.hostKeyAction;
+            cols = p.cols : 100;
+            rows = p.rows : 30;
+            onCwdChange = function(newCwd) {
+                gwRef.pushToOwner(cid, {
+                    type = "term.cwd";
+                    termId = termId;
+                    cwd = newCwd;
+                });
+            };
+        });
+
+        var ok, err = sshSess.connect();
+        if(!ok) {
+            if(err == "HOST_KEY_CONFIRM_REQUIRED" && sshSess.hostKeyPending) {
+                return owner.replyOk(cid, reqId, {
+                    needHostKeyConfirm = true;
+                    hostKey = sshSess.hostKeyPending;
+                });
+            }
+            return owner.replyErr(cid, reqId, err : "SSH 连接失败");
+        }
+
+        owner.terms[termId] = {
+            id = termId;
+            kind = "ssh";
+            ssh = sshSess;
+            ownerCid = cid;
+            startedAt = tonumber(..time());
+            sshConfig = {
+                host = p.host;
+                port = p.port : 22;
+                user = p.user : "root";
+                password = p.password;
+                keyFile = p.keyFile;
+                privateKey = p.privateKey;
+                passphrase = p.passphrase;
+                credentialId = p.credentialId;
+                proxy = p.proxy;
+            };
+        };
+
+        var recent = ..ditterm.store.recordRecent({
+            id = p.sessionId : "";
+            name = p.name : ((p.user : "root") ++ "@" ++ (p.host : ""));
+            type = "ssh";
+            target = (p.user : "root") ++ "@" ++ (p.host : "") ++ ":" ++ tostring(p.port : 22);
+        });
+
+        owner.replyOk(cid, reqId, {
+            termId = termId;
+            fingerprint = sshSess.fingerprint;
+            recent = recent;
+            host = p.host;
+            port = p.port : 22;
+            user = p.user : "root";
+        });
+    });
+
+    // ---- 2. Known Hosts Management ----
+    gw.registerHandler("knownHosts.list", function(cid, reqId, p) {
+        var khFile = ..ditterm.sshSession.knownHostsPath();
+        var entries = _kh.loadFile(khFile);
+        var out = {};
+        for(i = 1; #entries; 1) {
+            var e = entries[i];
+            ..table.push(out, {
+                index = i;
+                hosts = ..string.join(e.hosts, ",");
+                keyType = e.keyType;
+                fingerprint = ..ssh.key.fingerprint(e.keyBlob);
+            });
+        }
+        owner.replyOk(cid, reqId, { entries = out; path = khFile });
+    });
+
+    gw.registerHandler("knownHosts.trust", function(cid, reqId, p) {
+        var khFile = ..ditterm.sshSession.knownHostsPath();
+        var blob = ..base64.decode(p.keyBlobB64 : "");
+        if(!blob || #blob == 0) return owner.replyErr(cid, reqId, "无效的主机公钥");
+        var ok = _kh.appendFile(khFile, p.host, tonumber(p.port) : 22, p.keyType, blob);
+        if(!ok) return owner.replyErr(cid, reqId, "写入 known_hosts 失败");
+        owner.replyOk(cid, reqId, { ok = true });
+    });
+
+    gw.registerHandler("knownHosts.clear", function(cid, reqId, p) {
+        var khFile = ..ditterm.sshSession.knownHostsPath();
+        ..io.remove(khFile);
+        owner.replyOk(cid, reqId, { ok = true });
+    });
+
+    // ---- 3. Dedicated SFTP v3 Browser & File Transfer ----
+    gw.registerHandler("sftp.connect", function(cid, reqId, p) {
+        var sftpId = p.sftpId : p.termId : ..ditterm.store.newId("sftp");
+        if(owner.sftps[sftpId]) {
+            try { owner.sftps[sftpId].close(); } catch(e) {}
+            owner.sftps[sftpId] = null;
+        }
+
+        // Reuse connection config from associated SSH terminal if termId provided
+        var cfg = {};
+        if(p.termId && owner.terms[p.termId] && owner.terms[p.termId].sshConfig) {
+            for(k, v in owner.terms[p.termId].sshConfig) cfg[k] = v;
+        }
+        for(k, v in p) {
+            if(v !== null && k != "sftpId" && k != "termId") cfg[k] = v;
+        }
+
+        var sf = ..ditterm.sftpSession(cfg);
+        var ok, cwdOrErr = sf.connect();
+        if(!ok) {
+            if(cwdOrErr == "HOST_KEY_CONFIRM_REQUIRED" && sf.hostKeyPending) {
+                return owner.replyOk(cid, reqId, {
+                    needHostKeyConfirm = true;
+                    hostKey = sf.hostKeyPending;
+                });
+            }
+            return owner.replyErr(cid, reqId, cwdOrErr);
+        }
+
+        owner.sftps[sftpId] = sf;
+        var listing, lerr = sf.listdir(cwdOrErr);
+        if(!listing) return owner.replyErr(cid, reqId, lerr);
+
+        owner.replyOk(cid, reqId, {
+            sftpId = sftpId;
+            cwd = listing.cwd;
+            homeDir = listing.homeDir;
+            items = listing.items;
+        });
+    });
+
+    gw.registerHandler("sftp.close", function(cid, reqId, p) {
+        var sf = owner.sftps[p.sftpId];
+        owner.sftps[p.sftpId] = null;
+        if(sf) try { sf.close(); } catch(e) {}
+        owner.replyOk(cid, reqId, { ok = true });
+    });
+
+    gw.registerHandler("sftp.list", function(cid, reqId, p) {
+        var sf = owner.sftps[p.sftpId];
+        if(!sf) return owner.replyErr(cid, reqId, "SFTP 会话未连接");
+        var res, err = sf.listdir(p.path);
+        if(!res) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, res);
+    });
+
+    gw.registerHandler("sftp.mkdir", function(cid, reqId, p) {
+        var sf = owner.sftps[p.sftpId];
+        if(!sf) return owner.replyErr(cid, reqId, "SFTP 未连接");
+        var ok, err = sf.mkdir(p.path);
+        if(!ok) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, { ok = true });
+    });
+
+    gw.registerHandler("sftp.rename", function(cid, reqId, p) {
+        var sf = owner.sftps[p.sftpId];
+        if(!sf) return owner.replyErr(cid, reqId, "SFTP 未连接");
+        var ok, err = sf.rename(p.oldPath, p.newPath);
+        if(!ok) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, { ok = true });
+    });
+
+    gw.registerHandler("sftp.delete", function(cid, reqId, p) {
+        var sf = owner.sftps[p.sftpId];
+        if(!sf) return owner.replyErr(cid, reqId, "SFTP 未连接");
+        var ok, err = sf.remove(p.path, !!p.isDir);
+        if(!ok) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, { ok = true });
+    });
+
+    gw.registerHandler("sftp.chmod", function(cid, reqId, p) {
+        var sf = owner.sftps[p.sftpId];
+        if(!sf) return owner.replyErr(cid, reqId, "SFTP 未连接");
+        var ok, err = sf.chmod(p.path, p.mode);
+        if(!ok) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, { ok = true });
+    });
+
+    gw.registerHandler("sftp.readFile", function(cid, reqId, p) {
+        var sf = owner.sftps[p.sftpId];
+        if(!sf) return owner.replyErr(cid, reqId, "SFTP 未连接");
+        var res, err = sf.readFileText(p.path);
+        if(!res) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, res);
+    });
+
+    gw.registerHandler("sftp.writeFile", function(cid, reqId, p) {
+        var sf = owner.sftps[p.sftpId];
+        if(!sf) return owner.replyErr(cid, reqId, "SFTP 未连接");
+        var ok, err = sf.writeFileText(p.path, p.b64);
+        if(!ok) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, { ok = true; path = p.path });
+    });
+
+    gw.registerHandler("sftp.uploadB64", function(cid, reqId, p) {
+        var sf = owner.sftps[p.sftpId];
+        if(!sf) return owner.replyErr(cid, reqId, "SFTP 未连接");
+        var gwRef = owner;
+        var tid = p.transferId : ..ditterm.store.newId("xfer");
+        var ok, doneOrErr = sf.uploadB64(p.remotePath, p.b64, tid, function(done, total, pct) {
+            gwRef.pushToOwner(cid, {
+                type = "sftp.progress";
+                transferId = tid;
+                direction = "upload";
+                path = p.remotePath;
+                done = done;
+                total = total;
+                pct = pct;
+            });
+        });
+        if(!ok) return owner.replyErr(cid, reqId, doneOrErr);
+        owner.replyOk(cid, reqId, { ok = true; bytes = doneOrErr; transferId = tid });
+    });
+
+    gw.registerHandler("sftp.uploadLocal", function(cid, reqId, p) {
+        var sf = owner.sftps[p.sftpId];
+        if(!sf) return owner.replyErr(cid, reqId, "SFTP 未连接");
+        var localPath = p.localPath;
+        if(!localPath || #localPath == 0) {
+            localPath = openWin32FileDialog("选择要上传的本地文件");
+            if(!localPath) return owner.replyOk(cid, reqId, { cancelled = true });
+        }
+        var fname = ..io.splitpath(localPath).file;
+        var rdir = ..string.trimright(p.remoteDir : sf.cwd, "/");
+        var remotePath = p.remotePath : ((#rdir > 0 ? rdir : "") ++ "/" ++ fname);
+        var gwRef = owner;
+        var tid = p.transferId : ..ditterm.store.newId("xfer");
+        var ok, doneOrErr = sf.uploadLocalFile(localPath, remotePath, p.resume !== false, tid, function(done, total, pct) {
+            gwRef.pushToOwner(cid, {
+                type = "sftp.progress";
+                transferId = tid;
+                direction = "upload";
+                path = remotePath;
+                done = done;
+                total = total;
+                pct = pct;
+            });
+        });
+        if(!ok) return owner.replyErr(cid, reqId, doneOrErr);
+        owner.replyOk(cid, reqId, { ok = true; bytes = doneOrErr; remotePath = remotePath; transferId = tid });
+    });
+
+    gw.registerHandler("sftp.downloadLocal", function(cid, reqId, p) {
+        var sf = owner.sftps[p.sftpId];
+        if(!sf) return owner.replyErr(cid, reqId, "SFTP 未连接");
+        var dlDir = ..io.joinpath(..ditterm.store.getDataDir(), "downloads");
+        ..io.createDir(dlDir);
+        var baseName = p.fileName : ..string.match(p.remotePath : "download.bin", "([^/]+)$") : "download.bin";
+        baseName = ..string.replace(baseName, '[/\\\\:*?"<>|]', "_");
+        var localPath = (p.localPath && #p.localPath > 0) ? p.localPath : ..io.joinpath(dlDir, baseName);
+        var gwRef = owner;
+        var tid = p.transferId : ..ditterm.store.newId("xfer");
+        var ok, doneOrErr = sf.downloadToLocal(p.remotePath, localPath, p.resume !== false, tid, function(done, total, pct) {
+            gwRef.pushToOwner(cid, {
+                type = "sftp.progress";
+                transferId = tid;
+                direction = "download";
+                path = p.remotePath;
+                done = done;
+                total = total;
+                pct = pct;
+            });
+        });
+        if(!ok) return owner.replyErr(cid, reqId, doneOrErr);
+        owner.replyOk(cid, reqId, { ok = true; bytes = doneOrErr; localPath = localPath; transferId = tid });
+    });
+
+    gw.registerHandler("sftp.cancel", function(cid, reqId, p) {
+        var sf = owner.sftps[p.sftpId];
+        if(sf) sf.cancelTransfer(p.transferId);
+        owner.replyOk(cid, reqId, { ok = true });
+    });
+
+    // ---- 4. Encrypted Credential Vault ----
+    gw.registerHandler("vault.statusSync", function() {
+        return ..ditterm.vault.status();
+    });
+
+    gw.registerHandler("vault.status", function(cid, reqId, p) {
+        owner.replyOk(cid, reqId, ..ditterm.vault.status());
+    });
+
+    gw.registerHandler("vault.unlock", function(cid, reqId, p) {
+        var ok, stOrErr = ..ditterm.vault.unlock(p.password);
+        if(!ok) return owner.replyErr(cid, reqId, stOrErr);
+        owner.replyOk(cid, reqId, { status = stOrErr; credentials = ..ditterm.vault.list() });
+    });
+
+    gw.registerHandler("vault.lock", function(cid, reqId, p) {
+        var st = ..ditterm.vault.lock();
+        owner.replyOk(cid, reqId, { status = st });
+    });
+
+    gw.registerHandler("vault.setMaster", function(cid, reqId, p) {
+        var ok, stOrErr = ..ditterm.vault.setMasterPassword(p.newPassword, p.oldPassword);
+        if(!ok) return owner.replyErr(cid, reqId, stOrErr);
+        owner.replyOk(cid, reqId, { status = stOrErr });
+    });
+
+    gw.registerHandler("vault.disableMaster", function(cid, reqId, p) {
+        var ok, stOrErr = ..ditterm.vault.disableMasterPassword(p.password);
+        if(!ok) return owner.replyErr(cid, reqId, stOrErr);
+        owner.replyOk(cid, reqId, { status = stOrErr });
+    });
+
+    gw.registerHandler("vault.list", function(cid, reqId, p) {
+        var list, err = ..ditterm.vault.list();
+        if(!list) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, { status = ..ditterm.vault.status(); credentials = list });
+    });
+
+    gw.registerHandler("vault.upsert", function(cid, reqId, p) {
+        var item, err = ..ditterm.vault.upsert(p.credential : p);
+        if(!item) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, {
+            status = ..ditterm.vault.status();
+            credentials = ..ditterm.vault.list();
+        });
+    });
+
+    gw.registerHandler("vault.delete", function(cid, reqId, p) {
+        var ok, err = ..ditterm.vault.remove(p.id);
+        if(!ok) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, {
+            status = ..ditterm.vault.status();
+            credentials = ..ditterm.vault.list();
+        });
+    });
+
+    // ---- 5. SSH KeyGen & Key Manager ----
+    gw.registerHandler("keygen.list", function(cid, reqId, p) {
+        owner.replyOk(cid, reqId, { keys = ..ditterm.keygen.listKeys(); keysDir = ..ditterm.keygen.getKeysDir() });
+    });
+
+    gw.registerHandler("keygen.generate", function(cid, reqId, p) {
+        var res, err = ..ditterm.keygen.generateEd25519Key(p);
+        if(!res) return owner.replyErr(cid, reqId, err : "生成密钥失败");
+        owner.replyOk(cid, reqId, { key = res; keys = ..ditterm.keygen.listKeys() });
+    });
+
+    // ---- 6. Importer / Exporter ----
+    gw.registerHandler("import.exportJson", function(cid, reqId, p) {
+        owner.replyOk(cid, reqId, { json = ..ditterm.importer.exportJson() });
+    });
+
+    gw.registerHandler("import.json", function(cid, reqId, p) {
+        var res, err = ..ditterm.importer.importJson(p.content);
+        if(!res) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, res);
+    });
+
+    gw.registerHandler("import.sshConfig", function(cid, reqId, p) {
+        var res, err = ..ditterm.importer.importSshConfig(p.content);
+        if(!res) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, res);
+    });
+
+    gw.registerHandler("import.moba", function(cid, reqId, p) {
+        var res, err = ..ditterm.importer.importMobaSessions(p.content);
+        if(!res) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, res);
+    });
+
+    // ---- 7. Native File Picker ----
+    gw.registerHandler("dialog.pickFile", function(cid, reqId, p) {
+        var chosen = openWin32FileDialog(p.title : "选择文件", p.filter);
+        owner.replyOk(cid, reqId, { path = chosen : "" });
+    });
+};

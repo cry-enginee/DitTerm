@@ -1,0 +1,75 @@
+// DIT DitTerm Web Asset VFS Bootstrap (--preload for DITPK01 --bytecode + minimal-tree standalone exe)
+// Native DITPK01 handles all tree-shaken =ditp bytecode modules (builtin/*, lib/aardio/*, lib/ditterm/*).
+// This preload solely unpacks compressed static HTML/CSS/JS assets (`ditterm_web.vfs.z`) into memory.
+
+import zlib;
+
+var _bundle = ..bundle;
+var _vfsWeb = {};
+var _str = ..string;
+
+var _parseWebVfs = function(blob) {
+    if(!blob || #blob < 9) return false;
+    if(_str.slice(blob, 1, 5) != "DTVF1") return false;
+    var cnt = (blob[6] & 0xFF)
+            + ((blob[7] & 0xFF) * 256)
+            + ((blob[8] & 0xFF) * 65536)
+            + ((blob[9] & 0xFF) * 16777216);
+    var pos = 10;
+    var total = #blob;
+    for(i = 1; cnt; 1) {
+        if(pos + 5 > total) break;
+        var nlen = (blob[pos] & 0xFF) + ((blob[pos + 1] & 0xFF) * 256);
+        pos += 2;
+        if(pos + nlen - 1 > total) break;
+        var key = _str.lower(_str.slice(blob, pos, pos + nlen - 1));
+        pos += nlen;
+        if(pos + 3 > total) break;
+        var dlen = (blob[pos] & 0xFF)
+                 + ((blob[pos + 1] & 0xFF) * 256)
+                 + ((blob[pos + 2] & 0xFF) * 65536)
+                 + ((blob[pos + 3] & 0xFF) * 16777216);
+        pos += 4;
+        if(dlen > 0 && pos + dlen - 1 > total) break;
+        var val = (dlen > 0) ? _str.slice(blob, pos, pos + dlen - 1) : "";
+        pos += dlen;
+        if(_str.startWith(key, "web/")) {
+            key = _str.slice(key, 5);
+        }
+        _vfsWeb[key] = val;
+    }
+    return true;
+};
+
+..global.dittermReadWebAsset = function(rel) {
+    var r = _str.lower(tostring(rel : ""));
+    r = _str.replace(r, "\\", "/");
+    while(_str.startWith(r, "/")) r = _str.slice(r, 2);
+    if(#r == 0) r = "index.html";
+    return _vfsWeb[r];
+};
+
+if(_bundle && _bundle.read) {
+    // Hydrate tree-shaken precompiled builtin/*.aardio bytecode when running standalone without on-disk D:\dit\lib\
+    if(::User32 === null) {
+        var builtinOrder = { "_"; "string"; "table"; "io"; "raw"; "thread"; "struct"; "math" };
+        for(i = 1; #builtinOrder; 1) {
+            var bpath = "lib/aardio/builtin/" ++ builtinOrder[i] ++ ".aardio";
+            var bcode = _bundle.read(bpath);
+            if(bcode) {
+                var bfn, berr = ..loadcode(bcode, "@" ++ bpath);
+                if(!bfn) ..error("Failed to load builtin bytecode (" ++ bpath ++ "): " ++ tostring(berr), 2);
+                bfn();
+            }
+        }
+    }
+
+    var webZ = _bundle.read("ditterm_web.vfs.z");
+    if(webZ) {
+        var rawWeb, zerr = ..zlib.uncompress(webZ);
+        if(!rawWeb) {
+            ..error("Failed to decompress ditterm_web.vfs.z: " ++ tostring(zerr), 2);
+        }
+        _parseWebVfs(rawWeb);
+    }
+}

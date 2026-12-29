@@ -1,0 +1,216 @@
+// DIT DitTerm Protocol: Dedicated SFTP v3 Browser & Transfer Manager (powered by ssh.sftp + hpsocket)
+// Independent SFTP connection per SSH session so file transfers & remote edits never block terminal typing.
+
+import ssh;
+import ssh.sftp;
+import ssh.knownHosts;
+import base64;
+import ditterm.store;
+import ditterm.sshSession;
+
+namespace ditterm;
+
+var _kh = ..ssh.knownHosts;
+
+var formatOctalMode = function(perm) {
+    if(perm === null) return "0644";
+    var m = perm & 0x0FFF;
+    return ..string.format("%04o", m);
+};
+
+class sftpSession {
+    ctor(opts) {
+        this.opts = ..ditterm.sshSession.resolveAuthOptions(opts : {});
+        this.client = null;
+        this.sf = null;
+        this.cwd = "/";
+        this.homeDir = "/";
+        this.connected = false;
+        this.hostKeyPending = null;
+        this.cancelledTransfers = {};
+    };
+
+    connect = function() {
+        var o = this.opts;
+        var host = ..string.trim(tostring(o.host : ""));
+        if(#host == 0) return false, "SFTP 主机地址不能为空";
+
+        this.hostKeyPending = null;
+        var cli = ..ssh.client();
+        var connectCfg = ..ditterm.sshSession.buildConnectConfig(o, this, false);
+
+        var ok, err = cli.connect(connectCfg);
+        if(!ok) {
+            if(this.hostKeyPending) return false, "HOST_KEY_CONFIRM_REQUIRED";
+            return false, err : "SFTP SSH 认证失败";
+        }
+
+        var sf, sferr = cli.sftp();
+        if(!sf) {
+            cli.close();
+            return false, sferr : "打开 SFTP 子系统失败";
+        }
+
+        this.client = cli;
+        this.sf = sf;
+        this.connected = true;
+
+        var rp = sf.realpath(".");
+        this.homeDir = (rp && #rp > 0) ? rp : "/";
+        this.cwd = (o.initPath && #o.initPath > 0) ? o.initPath : this.homeDir;
+        return true, this.cwd;
+    };
+
+    listdir = function(path) {
+        if(!this.connected || !this.sf) return null, "SFTP 未连接";
+        var target = (path && #..string.trim(path) > 0) ? ..string.trim(path) : this.cwd;
+        var resolved = this.sf.realpath(target);
+        if(resolved && #resolved > 0) target = resolved;
+
+        var rawItems, err = this.sf.listdir(target);
+        if(!rawItems) return null, err : "列目录失败";
+        this.cwd = target;
+
+        var items = {};
+        for(i = 1; #rawItems; 1) {
+            var it = rawItems[i];
+            ..table.push(items, {
+                name = it.name;
+                path = it.path;
+                size = it.size : 0;
+                mtime = it.mtime : 0;
+                permissions = it.permissions : 0;
+                mode = formatOctalMode(it.permissions : 0);
+                isDir = it.isDir ? true : false;
+                isFile = it.isFile ? true : false;
+                isSymlink = it.isSymlink ? true : false;
+            });
+        }
+        return { cwd = target; homeDir = this.homeDir; items = items };
+    };
+
+    mkdir = function(path) {
+        if(!this.connected || !this.sf) return false, "SFTP 未连接";
+        return this.sf.mkdir(path);
+    };
+
+    rename = function(oldPath, newPath) {
+        if(!this.connected || !this.sf) return false, "SFTP 未连接";
+        return this.sf.rename(oldPath, newPath, true);
+    };
+
+    remove = function(path, isDir) {
+        if(!this.connected || !this.sf) return false, "SFTP 未连接";
+        if(isDir) return this.sf.rmtree(path);
+        return this.sf.remove(path);
+    };
+
+    chmod = function(path, octalStr) {
+        if(!this.connected || !this.sf) return false, "SFTP 未连接";
+        var mode = tonumber(tostring(octalStr : "644"), 8);
+        if(!mode) return false, "无效的八进制权限值（如 755 或 644）";
+        return this.sf.setstat(path, { permissions = mode });
+    };
+
+    readFileText = function(remotePath, maxBytes) {
+        if(!this.connected || !this.sf) return null, "SFTP 未连接";
+        maxBytes = maxBytes : (4 * 1024 * 1024);
+        var st = this.sf.stat(remotePath);
+        if(st && st.size && st.size > maxBytes) {
+            return null, "文件超过在线编辑上限 (" ++ tostring(st.size) ++ " 字节)";
+        }
+        var data, err = this.sf.readFile(remotePath);
+        if(data === null) return null, err : "读取远程文件失败";
+        return {
+            path = remotePath;
+            size = #data;
+            mode = st ? formatOctalMode(st.permissions) : "0644";
+            b64 = ..base64.encode(data, 0);
+        };
+    };
+
+    writeFileText = function(remotePath, b64Content) {
+        if(!this.connected || !this.sf) return false, "SFTP 未连接";
+        var raw = b64Content ? ..base64.decode(b64Content) : "";
+        var ok, err = this.sf.writeFile(remotePath, raw);
+        return ok, err;
+    };
+
+    uploadB64 = function(remotePath, b64Content, transferId, onProgress) {
+        if(!this.connected || !this.sf) return false, "SFTP 未连接";
+        var raw = b64Content ? ..base64.decode(b64Content) : "";
+        var total = #raw;
+        var f, err = this.sf.open(remotePath, "wb");
+        if(!f) return false, err : "打开远程文件失败";
+
+        var chunkSz = 32768;
+        var pos = 1;
+        var done = 0;
+        var cancelled = false;
+        while(pos <= total) {
+            if(transferId && this.cancelledTransfers[transferId]) {
+                cancelled = true;
+                break;
+            }
+            var len = total - pos + 1;
+            if(len > chunkSz) len = chunkSz;
+            var seg = ..string.slice(raw, pos, pos + len - 1);
+            var wok, werr = f.write(seg);
+            if(!wok) {
+                f.close();
+                return false, werr : "写入失败";
+            }
+            pos += len;
+            done += len;
+            if(onProgress) {
+                var pct = (total > 0) ? (done * 100.0 / total) : 100;
+                onProgress(done, total, pct);
+            }
+        }
+        if(total == 0 && onProgress) onProgress(0, 0, 100);
+        f.close();
+        if(transferId) this.cancelledTransfers[transferId] = null;
+        if(cancelled) return false, "传输已取消";
+        return true, done;
+    };
+
+    uploadLocalFile = function(localPath, remotePath, resume, transferId, onProgress) {
+        if(!this.connected || !this.sf) return false, "SFTP 未连接";
+        var selfRef = this;
+        var ok, doneOrErr = this.sf.upload(localPath, remotePath, {
+            resume = !!resume;
+            onProgress = function(done, total, pct) {
+                if(transferId && selfRef.cancelledTransfers[transferId]) return false;
+                if(onProgress) onProgress(done, total, pct);
+            };
+        });
+        if(transferId) this.cancelledTransfers[transferId] = null;
+        return ok, doneOrErr;
+    };
+
+    downloadToLocal = function(remotePath, localPath, resume, transferId, onProgress) {
+        if(!this.connected || !this.sf) return false, "SFTP 未连接";
+        var selfRef = this;
+        var ok, doneOrErr = this.sf.download(remotePath, localPath, {
+            resume = !!resume;
+            onProgress = function(done, total, pct) {
+                if(transferId && selfRef.cancelledTransfers[transferId]) return false;
+                if(onProgress) onProgress(done, total, pct);
+            };
+        });
+        if(transferId) this.cancelledTransfers[transferId] = null;
+        return ok, doneOrErr;
+    };
+
+    cancelTransfer = function(transferId) {
+        if(transferId) this.cancelledTransfers[transferId] = true;
+    };
+
+    close = function() {
+        this.connected = false;
+        try { if(this.sf) this.sf.close(); } catch(e) {}
+        try { if(this.client) this.client.close(); } catch(e) {}
+        this.sf = null;
+        this.client = null;
+    };
+}

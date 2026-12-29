@@ -1,0 +1,196 @@
+// DIT DitTerm Protocol: Serial COM Port Terminal (sys.comPort enumeration + Win32 Kernel32 Comm FFI)
+// Non-blocking ClearCommError + ReadFile loop integrated with DitTerm's main event loop.
+
+import sys.comPort;
+
+namespace ditterm;
+
+var k32 = ::Kernel32;
+
+var apiCreateFileW     = k32.api("CreateFileW", "pointer(ustring name, INT access, INT share, pointer sa, INT disp, INT flags, pointer tmpl)");
+var apiCloseHandle     = k32.api("CloseHandle", "bool(pointer h)");
+var apiGetCommState    = k32.api("GetCommState", "bool(pointer h, struct& dcb)");
+var apiSetCommState    = k32.api("SetCommState", "bool(pointer h, struct& dcb)");
+var apiSetCommTimeouts = k32.api("SetCommTimeouts", "bool(pointer h, struct& to)");
+var apiSetupComm       = k32.api("SetupComm", "bool(pointer h, INT inQ, INT outQ)");
+var apiPurgeComm       = k32.api("PurgeComm", "bool(pointer h, INT flags)");
+var apiClearCommError  = k32.api("ClearCommError", "bool(pointer h, INT& errs, struct& stat)");
+var apiReadFile        = k32.api("ReadFile", "bool(pointer h, pointer buf, INT n, INT& rd, pointer ov)");
+var apiWriteFile       = k32.api("WriteFile", "bool(pointer h, string buf, INT n, INT& wr, pointer ov)");
+var apiGetLastError    = k32.api("GetLastError", "INT()");
+
+var INVALID_HANDLE_VAL = .._PTR_SIZE == 8 ? topointer(-1) : topointer(0xFFFFFFFF);
+
+var parseParity = function(p) {
+    var s = ..string.lower(tostring(p : "none"));
+    if(s == "odd" || s == "o" || s == "1") return 1;
+    if(s == "even" || s == "e" || s == "2") return 2;
+    if(s == "mark" || s == "m" || s == "3") return 3;
+    if(s == "space" || s == "s" || s == "4") return 4;
+    return 0; // NOPARITY
+};
+
+var parseStopBits = function(sb) {
+    var s = tostring(sb : "1");
+    if(s == "1.5") return 1; // ONE5STOPBITS
+    if(s == "2") return 2;   // TWOSTOPBITS
+    return 0;                // ONESTOPBIT
+};
+
+var listPorts = function() {
+    var out = {};
+    try {
+        var raw = ..sys.comPort.list();
+        if(raw) {
+            for(i = 1; #raw; 1) {
+                var p = raw[i];
+                if(p && p.portName) {
+                    ..table.push(out, {
+                        portName = tostring(p.portName);
+                        friendlyName = tostring(p.friendlyName : p.portName);
+                        description = tostring(p.description : "");
+                    });
+                }
+            }
+        }
+    } catch(e) {}
+    return out;
+};
+
+class serialSession {
+    ctor(opts) {
+        opts = opts : {};
+        this.portName = ..string.upper(..string.trim(tostring(opts.portName : "COM1")));
+        this.baudRate = tonumber(opts.baudRate) : 115200;
+        this.dataBits = tonumber(opts.dataBits) : 8;
+        this.parity = parseParity(opts.parity);
+        this.stopBits = parseStopBits(opts.stopBits);
+        this.flowControl = ..string.lower(tostring(opts.flowControl : "none"));
+        this.hPort = null;
+        this.closed = false;
+    };
+
+    open = function() {
+        if(#this.portName == 0) return false, "请指定串口号（如 COM3）";
+        var devPath = ..string.startsWith(this.portName, "\\.\") ? this.portName : ("\\.\" ++ this.portName);
+        var h = apiCreateFileW(
+            devPath,
+            0xC0000000/*GENERIC_READ | GENERIC_WRITE*/,
+            0,
+            null,
+            3/*OPEN_EXISTING*/,
+            0,
+            null
+        );
+        if(!h || h == INVALID_HANDLE_VAL || tonumber(h) == -1 || tonumber(h) == 0) {
+            return false, "打开串口 " ++ this.portName ++ " 失败 (Win32 Error " ++ tostring(apiGetLastError()) ++ ")";
+        }
+
+        apiSetupComm(h, 16384, 16384);
+
+        var dcb = {
+            INT DCBlength = 28;
+            INT BaudRate = 115200;
+            INT fFlags = 1; // fBinary = 1
+            WORD wReserved = 0;
+            WORD XonLim = 2048;
+            WORD XoffLim = 512;
+            BYTE ByteSize = 8;
+            BYTE Parity = 0;
+            BYTE StopBits = 0;
+            byte XonChar = 0x11;
+            byte XoffChar = 0x13;
+            byte ErrorChar = 0;
+            byte EofChar = 0;
+            byte EvtChar = 0;
+            WORD wReserved1 = 0;
+        };
+        dcb.DCBlength = ..raw.sizeof(dcb);
+        var okGet;
+        okGet, dcb = apiGetCommState(h, dcb);
+        if(!okGet) {
+            apiCloseHandle(h);
+            return false, "GetCommState 失败";
+        }
+
+        dcb.BaudRate = this.baudRate;
+        dcb.ByteSize = this.dataBits;
+        dcb.Parity = this.parity;
+        dcb.StopBits = this.stopBits;
+
+        // Configure flow control bits in fFlags:
+        // bit 0: fBinary (1), bit 1: fParity (2), bit 2: fOutxCtsFlow (4),
+        // bit 8: fOutX (256), bit 9: fInX (512), bits 12-13: fRtsControl (0x1000=ENABLE, 0x2000=HANDSHAKE)
+        var flags = 1 | (this.parity != 0 ? 2 : 0) | 0x0010/*fDtrControl=ENABLE*/;
+        if(this.flowControl == "rtscts") {
+            flags = flags | 4 | 0x2000;
+        } elseif(this.flowControl == "xonxoff") {
+            flags = flags | 256 | 512 | 0x1000;
+        } else {
+            flags = flags | 0x1000;
+        }
+        dcb.fFlags = flags;
+
+        var okSet;
+        okSet, dcb = apiSetCommState(h, dcb);
+        if(!okSet) {
+            apiCloseHandle(h);
+            return false, "SetCommState 失败 (" ++ tostring(this.baudRate) ++ " bps)";
+        }
+
+        // Non-blocking immediate read timeout
+        var timeouts = {
+            INT ReadIntervalTimeout = 0xFFFFFFFF;
+            INT ReadTotalTimeoutMultiplier = 0;
+            INT ReadTotalTimeoutConstant = 0;
+            INT WriteTotalTimeoutMultiplier = 0;
+            INT WriteTotalTimeoutConstant = 1000;
+        };
+        apiSetCommTimeouts(h, timeouts);
+        apiPurgeComm(h, 0x0F/*PURGE_TXABORT|RXABORT|TXCLEAR|RXCLEAR*/);
+
+        this.hPort = h;
+        return true;
+    };
+
+    write = function(data) {
+        if(this.closed || !this.hPort) return false;
+        var s = tostring(data : "");
+        if(#s == 0) return true;
+        var ok, wr = apiWriteFile(this.hPort, s, #s, 0, null);
+        return !!ok, wr;
+    };
+
+    pollData = function() {
+        if(this.closed || !this.hPort) return "", true, 0;
+        var stat = { INT flags = 0; INT cbInQue = 0; INT cbOutQue = 0 };
+        var ok, errs;
+        ok, errs, stat = apiClearCommError(this.hPort, 0, stat);
+        if(!ok) {
+            this.closed = true;
+            return "", true, -1;
+        }
+        var avail = stat.cbInQue : 0;
+        if(avail <= 0) return "", false, 0;
+        if(avail > 16384) avail = 16384;
+        var buf = ..raw.buffer(avail);
+        var rok, n = apiReadFile(this.hPort, buf, avail, 0, null);
+        if(!rok) {
+            this.closed = true;
+            return "", true, -1;
+        }
+        if(!n || n <= 0) return "", false, 0;
+        return ..string.slice(tostring(buf), 1, n), false, 0;
+    };
+
+    close = function() {
+        if(this.closed && !this.hPort) return;
+        this.closed = true;
+        if(this.hPort) {
+            try { apiCloseHandle(this.hPort); } catch(e) {}
+            this.hPort = null;
+        }
+    };
+}
+
+serialSession.listPorts = listPorts;

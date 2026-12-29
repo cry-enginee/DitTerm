@@ -1,0 +1,188 @@
+// DIT DitTerm Pure-DIT Packager:
+// Leverages latest DIT `dit build` native `--bytecode` (=ditp compilation) + minimal dependency tree-shaker,
+// packing ONLY static `web/` frontend files into `ditterm_web.vfs.z` and compiling single `dist\DitTerm.exe`.
+
+import fsys;
+import zlib;
+import process.popen;
+
+var packU16LE = function(v) {
+    return ..string.pack(v & 0xFF, (v >>> 8) & 0xFF);
+};
+
+var packU32LE = function(v) {
+    return ..string.pack(v & 0xFF, (v >>> 8) & 0xFF, (v >>> 16) & 0xFF, (v >>> 24) & 0xFF);
+};
+
+var packDtvf1 = function(entries) {
+    var parts = { "DTVF1"; packU32LE(#entries) };
+    for(i = 1; #entries; 1) {
+        var e = entries[i];
+        var p = e.path;
+        var d = e.data : "";
+        ..table.push(parts, packU16LE(#p), p, packU32LE(#d), d);
+    }
+    return ..string.join(parts, "");
+};
+
+var getEnv = function(name) {
+    var buf = ..raw.buffer(1024);
+    var n = ::Kernel32.GetEnvironmentVariableA(name, buf, 1024);
+    if(n && n > 0) return ..string.slice(tostring(buf), 1, n);
+    return null;
+};
+
+var runCmdCapture = function(exe, args) {
+    var prcs, err = ..process.popen(exe, args);
+    if(!prcs) return false, "", "spawn failed: " ++ tostring(err), -1;
+    var outParts = {};
+    var errParts = {};
+    for(all, o, e in prcs.each(10)) {
+        if(o && #o > 0) ..table.push(outParts, o);
+        if(e && #e > 0) ..table.push(errParts, e);
+    }
+    var ok, remOut, remErr, code = prcs.waitOne();
+    if(remOut && #remOut > 0) ..table.push(outParts, remOut);
+    if(remErr && #remErr > 0) ..table.push(errParts, remErr);
+    if(code === null) code = prcs.getExitCode();
+    prcs.close();
+    return (ok && code == 0), ..string.join(outParts, ""), ..string.join(errParts, ""), code : -1;
+};
+
+// Parse CLI flags: --console, --out <path>, --regen-icon
+var consoleMode = false;
+var customOut = null;
+var regenIcon = false;
+var argv = .._ARGV : {};
+var ai = 1;
+while(ai <= #argv) {
+    var a = tostring(argv[ai] : "");
+    if(a == "--console") consoleMode = true;
+    elseif(a == "--regen-icon") regenIcon = true;
+    elseif(a == "--out" && ai < #argv) {
+        ai += 1;
+        customOut = tostring(argv[ai]);
+    }
+    ai += 1;
+}
+
+var rootDir = ..io.fullpath(".");
+if(!..io.exist(..io.joinpath(rootDir, "main.aardio"))) {
+    ..io.print("ERROR: main.aardio not found in current working directory: " ++ rootDir);
+    return 1;
+}
+
+// Prefer latest runtime/build/dit-win-x64-jit.exe & dit-runner-win-x64-jit.exe (supports native --bytecode & minimal-tree)
+var ditExe = ..io._exepath;
+var ditRoot = getEnv("DIT_ROOT");
+if(!ditRoot || !..fsys.isDir(..io.joinpath(ditRoot, "lib", "aardio"))) {
+    var cand1 = ..io.fullpath(..io.joinpath(..io.splitpath(ditExe).dir, "..", "..", ".."));
+    var cand2 = ..io.fullpath(..io.joinpath(..io.splitpath(ditExe).dir, "..", ".."));
+    if(..fsys.isDir(..io.joinpath(cand1, "lib", "aardio"))) ditRoot = cand1;
+    elseif(..fsys.isDir(..io.joinpath(cand2, "lib", "aardio"))) ditRoot = cand2;
+    else ditRoot = "D:\\dit";
+}
+
+var latestBuildDit = ..io.joinpath(ditRoot, "runtime", "build", "dit-win-x64-jit.exe");
+if(..io.exist(latestBuildDit)) ditExe = latestBuildDit;
+
+var latestRunner = ..io.joinpath(ditRoot, "runtime", "build", "dit-runner-win-x64-jit.exe");
+if(!..io.exist(latestRunner)) {
+    latestRunner = ..io.joinpath(ditRoot, "runtime", "distribuild", "bin", "runners", "dit-runner-win-x64-jit.exe");
+}
+
+var buildDir = ..io.joinpath(rootDir, "build");
+var distDir  = ..io.joinpath(rootDir, "dist");
+var iconPath = ..io.joinpath(rootDir, "assets", "ditterm.ico");
+..io.createDir(buildDir);
+..io.createDir(distDir);
+
+if(regenIcon || !..io.exist(iconPath)) {
+    var genScript = ..io.joinpath(rootDir, "tools", "gen_icon.aau");
+    var okIco, outIco, errIco = runCmdCapture(ditExe, { "run"; genScript; "--lang"; "aardio" });
+    if(!okIco) {
+        ..io.print("ERROR generating icon: " ++ errIco ++ outIco);
+        return 1;
+    }
+    if(#outIco > 0) ..io.stdout.write(outIco);
+}
+
+var collectWebTree = function(baseDir) {
+    var paths = {};
+    var fullMap = {};
+    var normBase = ..string.replace(..io.fullpath(baseDir), "\\", "/");
+    while(#normBase > 1 && ..string.endWith(normBase, "/")) {
+        normBase = ..string.slice(normBase, 1, -2);
+    }
+    var cutOff = #normBase + 2;
+
+    ..fsys.enum(baseDir, "*.*", function(d, f, full) {
+        if(!f) return;
+        var normFull = ..string.replace(full, "\\", "/");
+        var rel = ..string.lower(..string.slice(normFull, cutOff));
+        var vpath = "web/" ++ rel;
+        ..table.push(paths, vpath);
+        fullMap[vpath] = full;
+    }, true);
+
+    ..table.sort(paths);
+    return paths, fullMap;
+};
+
+// Pack static Web UI assets ONLY (DIT native minimal-tree handles builtin/*, lib/aardio/* & lib/ditterm/*)
+var webEntries = {};
+var webDir = ..io.joinpath(rootDir, "web");
+var webPaths, webFull = collectWebTree(webDir);
+for(i = 1; #webPaths; 1) {
+    var vp = webPaths[i];
+    ..table.push(webEntries, { path = vp; data = ..string.load(webFull[vp]) : "" });
+}
+
+var webRaw  = packDtvf1(webEntries);
+var webComp = ..zlib.compress(webRaw, "zlib", 9);
+var webVfsPath = ..io.joinpath(buildDir, "ditterm_web.vfs.z");
+..string.save(webVfsPath, webComp);
+
+..io.print(..string.format("[build_dist] Web Assets VFS: %d files, %d raw -> %d bytes zlib", #webEntries, #webRaw, #webComp));
+
+var outExe = customOut ? ..io.fullpath(customOut) : ..io.joinpath(distDir, "DitTerm.exe");
+..io.createDir(..io.splitpath(outExe).dir);
+
+var buildArgs = {
+    "build";
+    rootDir;
+    "--target"; "win-x64-jit";
+    "--bytecode";
+    "--preload"; ..io.joinpath(rootDir, "tools", "vfs_boot.aau");
+    "--asset"; webVfsPath;
+    "--out"; outExe;
+    consoleMode ? "--console" : "--gui";
+};
+if(..io.exist(latestRunner)) {
+    ..table.push(buildArgs, "--runner", latestRunner);
+}
+if(..io.exist(iconPath)) {
+    ..table.push(buildArgs, "--icon", iconPath);
+}
+
+var okB, outB, errB, codeB = runCmdCapture(ditExe, buildArgs);
+if(#outB > 0) ..io.stdout.write(outB);
+if(#errB > 0) ..io.stderr.write(errB);
+if(!okB) {
+    ..io.print("ERROR: dit build failed exit=" ++ tostring(codeB));
+    return 1;
+}
+
+var okI, outI, errI, codeI = runCmdCapture(ditExe, { "build"; "--inspect"; outExe });
+if(#outI > 0) ..io.stdout.write(outI);
+if(#errI > 0) ..io.stderr.write(errI);
+if(!okI) {
+    ..io.print("ERROR: dit build --inspect failed exit=" ++ tostring(codeI));
+    return 1;
+}
+
+var exeFile = ..io.file(outExe, "rb");
+var exeSize = exeFile ? exeFile.size() : 0;
+if(exeFile) exeFile.close();
+..io.print(..string.format("[build_dist] Built minimal-tree bytecode single-file executable: %s (%.2f MB)", outExe, exeSize / 1048576.0));
+return 0;

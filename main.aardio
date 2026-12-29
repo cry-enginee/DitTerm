@@ -1,0 +1,188 @@
+// DitTerm — MobaXterm-Class All-in-One Terminal & Remote Computing Client (DIT 2.0)
+// Native Win32 Desktop Host (win.ui + Edge WebView2) + hpsocket.httpServer Proactor AIO Gateway.
+
+import win.ui;
+import web.view;
+import JSON;
+import gdip.encoder;
+import com;
+import ditterm.store;
+import ditterm.gateway;
+import ditterm.phase2;
+import ditterm.phase3;
+import ditterm.phase4;
+import ditterm.phase5;
+
+var k32 = ::Kernel32;
+var u32 = ::User32;
+
+var getEnvStr = function(name) {
+    var buf = raw.buffer(1024);
+    var n = k32.GetEnvironmentVariableA(name, buf, 1024);
+    if(n && n > 0) return string.slice(tostring(buf), 1, n);
+    return null;
+};
+
+// Resolve app/data root directory (portable mode uses exeDir/data when running standalone, or DITTERM_DATA_ROOT override)
+var envRoot = getEnvStr("DITTERM_DATA_ROOT");
+var appRoot = envRoot ? io.fullpath(envRoot) : io.fullpath(".");
+if(!envRoot && !io.exist(io.joinpath(appRoot, "web", "index.html"))) {
+    var exeDir = io.splitpath(io._exepath).dir;
+    if(io.exist(io.joinpath(exeDir, "web", "index.html"))) {
+        appRoot = exeDir;
+    } elseif(global.dittermReadWebAsset) {
+        appRoot = exeDir;
+    }
+}
+
+ditterm.store.init(appRoot);
+var settings = ditterm.store.loadSettings();
+
+var headless = (getEnvStr("DITTERM_HEADLESS") == "1");
+var autoCloseMs = tonumber(getEnvStr("DITTERM_AUTOCLOSE_MS")) : 0;
+var fixedPort = tonumber(getEnvStr("DITTERM_PORT")) : 0;
+var fixedToken = getEnvStr("DITTERM_TOKEN");
+
+var winform = null;
+var wb = null;
+var pumpTimerId = null;
+var shuttingDown = false;
+
+var gw = ditterm.gateway({
+    rootDir = appRoot;
+    webDir = io.joinpath(appRoot, "web");
+    token = fixedToken;
+    preferDiskWeb = (getEnvStr("DITTERM_DEV_WEB") == "1");
+    onShutdownRequest = function() {
+        if(winform) {
+            winform.setTimeout(function() {
+                winform.close();
+            }, 20);
+        } else {
+            win.quitMessage();
+        }
+    };
+});
+
+ditterm.phase2.register(gw);
+ditterm.phase3.register(gw);
+ditterm.phase4.register(gw);
+ditterm.phase5.register(gw);
+
+var okBind, portOrErr = gw.start(fixedPort);
+if(!okBind) {
+    io.print("DitTerm: failed to start hpsocket gateway: " ++ tostring(portOrErr));
+    return 1;
+}
+
+var url = gw.getUrl();
+
+if(headless) {
+    // Message-only form drives hpsocket AIO + ConPTY/SSH timers in headless mode
+    var msgForm = win.form({});
+    msgForm.messageOnly();
+    pumpTimerId = msgForm.setInterval(function() {
+        gw.tick();
+    }, 10);
+
+    io.print("DITTERM_READY " ++ JSON.stringify({
+        port = gw.port;
+        token = gw.token;
+        url = url;
+        engine = "hpsocket";
+        headless = true;
+    }));
+
+    if(autoCloseMs > 0) {
+        msgForm.setTimeout(function() {
+            win.quitMessage();
+        }, autoCloseMs);
+    }
+
+    win.loopMessage();
+    if(pumpTimerId) msgForm.clearInterval(pumpTimerId);
+    gw.stop();
+    return 0;
+}
+
+// Create native Win32 window with saved geometry
+var winW = (settings.window && settings.window.width) ? tonumber(settings.window.width) : 1360;
+var winH = (settings.window && settings.window.height) ? tonumber(settings.window.height) : 840;
+if(winW < 800) winW = 1360;
+if(winH < 520) winH = 840;
+
+winform = win.form(
+    text = "DitTerm — All-in-One Terminal & Remote Computing";
+    right = winW;
+    bottom = winH;
+    bgcolor = 0x211915;
+);
+winform.center();
+
+// Start hpsocket AIO + terminal pump BEFORE WebView2 navigates to localhost
+pumpTimerId = winform.setInterval(function() {
+    gw.tick();
+}, 10);
+
+// Attach Edge WebView2
+wb = web.view(winform);
+if(!wb || !wb.valid) {
+    io.print("DitTerm: Edge WebView2 Runtime unavailable");
+    if(pumpTimerId) winform.clearInterval(pumpTimerId);
+    winform.close();
+    gw.stop();
+    return 1;
+}
+
+var windowRevealed = false;
+var revealWindow = function() {
+    if(windowRevealed || shuttingDown || !winform) return;
+    windowRevealed = true;
+    try { if(wb) wb.adjust(); } catch(e) {}
+    winform.show(true);
+    u32.ShowWindow(winform.hwnd, 5/*SW_SHOW*/);
+    u32.SetForegroundWindow(winform.hwnd);
+};
+
+winform.onDestroy = function() {
+    if(shuttingDown) return;
+    shuttingDown = true;
+    if(pumpTimerId) {
+        winform.clearInterval(pumpTimerId);
+        pumpTimerId = null;
+    }
+    try {
+        var rc = winform.getRect();
+        if(rc) {
+            var w = rc.right - rc.left;
+            var h = rc.bottom - rc.top;
+            if(w >= 800 && h >= 520) {
+                ditterm.store.saveSettings({
+                    window = { width = w; height = h; maximized = false };
+                });
+            }
+        }
+    } catch(e) {}
+    try { if(wb) wb.close(); } catch(e) {}
+    gw.stop();
+};
+
+// Navigate while hidden, then reveal after WebView finishes initial load (prevents startup dark flash)
+wb.onDocumentComplete = function() {
+    if(!shuttingDown && winform) {
+        winform.setTimeout(revealWindow, 40);
+    }
+};
+wb.go(url);
+winform.setTimeout(revealWindow, 800);
+
+if(autoCloseMs > 0) {
+    winform.setTimeout(function() {
+        io.print("DITTERM_GUI_OK engine=hpsocket port=" ++ tostring(gw.port) ++ " valid=" ++ tostring(wb.valid));
+        winform.close();
+    }, autoCloseMs);
+}
+
+win.loopMessage();
+gw.stop();
+return 0;

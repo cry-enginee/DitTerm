@@ -1,0 +1,164 @@
+// DIT DitTerm Phase 5 RPC Module: VNC / RFB Remote Desktop Client & Portable/Packaging Helpers
+// Plugs into gateway.extraHandlers + addTickHook/addCleanupHook.
+
+import ditterm.store;
+import ditterm.sshSession;
+import ditterm.vncSession;
+
+namespace ditterm.phase5;
+
+register = function(gw) {
+    gw.vncs = {};
+
+    gw.addTickHook(function(selfGw) {
+        var nowTick = ..time.tick();
+        var deadIds = {};
+
+        for(vncId, rec in selfGw.vncs) {
+            if(!rec || !rec.sess) continue;
+            var events, closed = rec.sess.pollEvents(nowTick);
+            if(events && #events > 0) {
+                for(i = 1; #events; 1) {
+                    var ev = events[i];
+                    selfGw.pushToOwner(rec.ownerCid, {
+                        type = "vnc.event";
+                        vncId = vncId;
+                        kind = ev.kind;
+                        x = ev.x;
+                        y = ev.y;
+                        w = ev.w;
+                        h = ev.h;
+                        srcX = ev.srcX;
+                        srcY = ev.srcY;
+                        width = ev.width;
+                        height = ev.height;
+                        b64 = ev.b64;
+                        text = ev.text;
+                    });
+                }
+            }
+            if(closed) {
+                ..table.push(deadIds, vncId);
+            }
+        }
+
+        for(i = 1; #deadIds; 1) {
+            var id = deadIds[i];
+            var rec = selfGw.vncs[id];
+            selfGw.vncs[id] = null;
+            if(rec) {
+                selfGw.pushToOwner(rec.ownerCid, {
+                    type = "vnc.closed";
+                    vncId = id;
+                    reason = rec.sess ? rec.sess.lastErr : "";
+                });
+                try { if(rec.sess) rec.sess.close(); } catch(e) {}
+            }
+        }
+    });
+
+    gw.addCleanupHook(function(selfGw) {
+        for(vncId, rec in selfGw.vncs) {
+            try { if(rec && rec.sess) rec.sess.close(); } catch(e) {}
+        }
+        selfGw.vncs = {};
+    });
+
+    gw.addDisconnectHook(function(selfGw, cid) {
+        var stale = {};
+        for(vncId, rec in selfGw.vncs) {
+            if(rec && rec.ownerCid == cid) ..table.push(stale, vncId);
+        }
+        for(i = 1; #stale; 1) {
+            var rec = selfGw.vncs[stale[i]];
+            selfGw.vncs[stale[i]] = null;
+            try { if(rec && rec.sess) rec.sess.close(); } catch(e) {}
+        }
+    });
+
+    gw.registerHandler("vnc.open", function(cid, reqId, p) {
+        var vncId = p.vncId : ..ditterm.store.newId("vnc");
+        var prev = owner.vncs[vncId];
+        if(prev) {
+            owner.vncs[vncId] = null;
+            try { if(prev.sess) prev.sess.close(); } catch(e) {}
+        }
+
+        var opts = ..ditterm.sshSession.resolveAuthOptions(p : {});
+        var sess = ..ditterm.vncSession({
+            host = opts.host : p.host;
+            port = tonumber(opts.port : p.port) : 5900;
+            password = opts.password : p.password;
+            viewOnly = !!p.viewOnly;
+            shared = (p.shared === null) ? true : !!p.shared;
+            proxy = opts.proxy : p.proxy;
+            timeout = p.timeout;
+        });
+
+        var ok, err = sess.connect();
+        if(!ok) return owner.replyErr(cid, reqId, err);
+
+        owner.vncs[vncId] = {
+            id = vncId;
+            sess = sess;
+            ownerCid = cid;
+            startedAt = tonumber(..time());
+        };
+
+        var recent = ..ditterm.store.recordRecent({
+            id = p.sessionId : "";
+            name = p.name : ("VNC " ++ sess.host);
+            type = "vnc";
+            target = sess.host ++ ":" ++ tostring(sess.port);
+        });
+
+        owner.replyOk(cid, reqId, {
+            vncId = vncId;
+            host = sess.host;
+            port = sess.port;
+            width = sess.width;
+            height = sess.height;
+            desktopName = sess.desktopName;
+            viewOnly = sess.viewOnly;
+            recent = recent;
+        });
+    });
+
+    gw.registerHandler("vnc.close", function(cid, reqId, p) {
+        var id = tostring(p.vncId : "");
+        var rec = owner.vncs[id];
+        owner.vncs[id] = null;
+        if(rec && rec.sess) {
+            try { rec.sess.close(); } catch(e) {}
+        }
+        owner.replyOk(cid, reqId, { ok = true; vncId = id });
+    });
+
+    gw.registerHandler("vnc.pointer", function(cid, reqId, p) {
+        var rec = owner.vncs[tostring(p.vncId : "")];
+        if(!rec || !rec.sess) return owner.replyErr(cid, reqId, "VNC session not active");
+        var ok = rec.sess.sendPointerEvent(p.mask, p.x, p.y);
+        owner.replyOk(cid, reqId, { ok = ok });
+    });
+
+    gw.registerHandler("vnc.key", function(cid, reqId, p) {
+        var rec = owner.vncs[tostring(p.vncId : "")];
+        if(!rec || !rec.sess) return owner.replyErr(cid, reqId, "VNC session not active");
+        var ok = rec.sess.sendKeyEvent(p.down, p.keysym);
+        owner.replyOk(cid, reqId, { ok = ok });
+    });
+
+    gw.registerHandler("vnc.refresh", function(cid, reqId, p) {
+        var rec = owner.vncs[tostring(p.vncId : "")];
+        if(!rec || !rec.sess) return owner.replyErr(cid, reqId, "VNC session not active");
+        var ok = rec.sess.requestUpdate(!p.full, 0, 0, rec.sess.width, rec.sess.height);
+        owner.replyOk(cid, reqId, { ok = ok });
+    });
+
+    gw.registerHandler("vnc.clipboard", function(cid, reqId, p) {
+        var rec = owner.vncs[tostring(p.vncId : "")];
+        if(!rec || !rec.sess) return owner.replyErr(cid, reqId, "VNC session not active");
+        var ok = rec.sess.sendCutText(p.text);
+        owner.replyOk(cid, reqId, { ok = ok });
+    });
+}

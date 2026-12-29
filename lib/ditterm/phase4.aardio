@@ -1,0 +1,461 @@
+// DIT DitTerm Phase 4 RPC Module: SSH Tunnels (-L/-R/-D), Remote Monitor Bar, Macros/Snippets/DIT Scripts,
+// Network Tools (Ping/Tracert/DNS/PortScan/Adapters/Ports/Crypto) & Built-In HTTP/WebDAV Share Server.
+
+import JSON;
+import base64;
+import ditterm.store;
+import ditterm.sshTunnel;
+import ditterm.sshMonitor;
+import ditterm.automation;
+import ditterm.netTools;
+import ditterm.fileShare;
+
+namespace ditterm.phase4;
+
+var tunnelsPath = function() {
+    return ..io.joinpath(..ditterm.store.getDataDir(), "tunnels.json");
+};
+
+var loadTunnelProfiles = function() {
+    var p = tunnelsPath();
+    if(!..io.exist(p)) return {};
+    var txt = ..string.load(p);
+    var arr = txt ? ..JSON.tryParse(txt) : null;
+    return (..type(arr) == "table") ? arr : {};
+};
+
+var saveTunnelProfiles = function(list) {
+    ..ditterm.store.atomicWrite(tunnelsPath(), ..JSON.stringify(list : {}, true));
+};
+
+// Native Win32 Folder Picker (SHBrowseForFolderW)
+var pickFolderDialog = function(title) {
+    var shell32 = null;
+    var ole32 = null;
+    try {
+        shell32 = ..raw.loadDll("Shell32.dll");
+        ole32 = ..raw.loadDll("Ole32.dll");
+    } catch(e) {}
+    if(!shell32) return null;
+    var apiBrowse = shell32.api("SHBrowseForFolderW", "pointer(struct& bi)");
+    var apiGetPath = shell32.api("SHGetPathFromIDListW", "bool(pointer pidl, pointer pszPath)");
+    var apiCoTaskMemFree = ole32 ? ole32.api("CoTaskMemFree", "void(pointer pv)") : null;
+    if(!apiBrowse || !apiGetPath) return null;
+
+    var dispBuf = ..raw.buffer(1024);
+    var titleU = ..string.toUtf16(title : "选择本地共享文件夹");
+    var bi = {
+        addr hwndOwner = 0;
+        pointer pidlRoot = null;
+        pointer pszDisplayName = ..raw.toPointer(dispBuf);
+        pointer lpszTitle = ..raw.toPointer(titleU);
+        INT ulFlags = 0x0041; // BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE
+        pointer lpfn = null;
+        addr lParam = 0;
+        int iImage = 0;
+    };
+    var pidl = apiBrowse(bi);
+    if(!pidl) return null;
+    var pathBuf = ..raw.buffer(2048);
+    var ok = apiGetPath(pidl, pathBuf);
+    if(apiCoTaskMemFree) apiCoTaskMemFree(pidl);
+    if(!ok) return null;
+    return ..string.fromUtf16(pathBuf, 65001, -1);
+};
+
+register = function(gw) {
+    gw.tunnels = {};   // id -> sshTunnel instance
+    gw.monitors = {};  // termId -> sshMonitor instance
+    gw.pings = {};     // pingId -> { stream, ownerCid }
+    gw.shareSrv = ..ditterm.fileShareServer();
+    var autoStartDone = false;
+
+    // Reclaim orphaned ping streams when a WebSocket client disconnects
+    gw.addDisconnectHook(function(selfGw, cid) {
+        var stalePings = {};
+        for(pid, rec in selfGw.pings) {
+            if(rec && rec.ownerCid == cid) ..table.push(stalePings, pid);
+        }
+        for(i = 1; #stalePings; 1) {
+            var rec = selfGw.pings[stalePings[i]];
+            selfGw.pings[stalePings[i]] = null;
+            try { if(rec && rec.stream) rec.stream.close(); } catch(e) {}
+        }
+    });
+
+    // Register background pump hook on gateway tick()
+    gw.onAfterTick = function(selfGw) {
+        if(!autoStartDone) {
+            autoStartDone = true;
+            var profiles = loadTunnelProfiles();
+            for(i = 1; #profiles; 1) {
+                var prof = profiles[i];
+                if(prof && prof.autoStart && prof.id && !selfGw.tunnels[prof.id]) {
+                    try {
+                        var t = ..ditterm.sshTunnel(prof);
+                        var okAuto = t.start();
+                        if(okAuto) selfGw.tunnels[prof.id] = t;
+                    } catch(e) {}
+                }
+            }
+        }
+        for(tid, tun in selfGw.tunnels) {
+            if(tun && tun.running) {
+                tun.pump();
+            }
+        }
+        var nowTick = ..time.tick();
+        var donePingIds = {};
+        for(pid, rec in selfGw.pings) {
+            if(!rec || !rec.stream) continue;
+            var ev = rec.stream.step(nowTick);
+            if(ev) {
+                selfGw.pushToOwner(rec.ownerCid, {
+                    type = "tools.pingReply";
+                    pingId = pid;
+                    reply = ev.reply;
+                    summary = ev.summary;
+                    done = ev.done;
+                });
+                if(ev.done) {
+                    ..table.push(donePingIds, { id = pid; summary = ev.summary });
+                }
+            }
+        }
+        for(i = 1; #donePingIds; 1) {
+            var item = donePingIds[i];
+            var rec = selfGw.pings[item.id];
+            selfGw.pings[item.id] = null;
+            if(rec) {
+                selfGw.pushToOwner(rec.ownerCid, {
+                    type = "tools.pingDone";
+                    pingId = item.id;
+                    stopped = false;
+                    summary = item.summary;
+                });
+                try { if(rec.stream) rec.stream.close(); } catch(e) {}
+            }
+        }
+    };
+
+    gw.onStopCleanup = function(selfGw) {
+        for(tid, tun in selfGw.tunnels) {
+            try { if(tun) tun.stop(); } catch(e) {}
+        }
+        selfGw.tunnels = {};
+        for(pid, rec in selfGw.pings) {
+            try { if(rec && rec.stream) rec.stream.close(); } catch(e) {}
+        }
+        selfGw.pings = {};
+        for(mid, mon in selfGw.monitors) {
+            try { if(mon) mon.close(); } catch(e) {}
+        }
+        selfGw.monitors = {};
+        try { if(selfGw.shareSrv) selfGw.shareSrv.stop(); } catch(e) {}
+    };
+
+    var buildTunnelListPayload = function(selfGw) {
+        var profiles = loadTunnelProfiles();
+        var out = {};
+        for(i = 1; #profiles; 1) {
+            var p = profiles[i];
+            var active = selfGw.tunnels[p.id];
+            if(active) {
+                ..table.push(out, active.getStatus());
+            } else {
+                ..table.push(out, {
+                    id = p.id;
+                    name = p.name;
+                    mode = p.mode : "local";
+                    sshHost = p.host : "";
+                    sshPort = tonumber(p.port) : 22;
+                    sshUser = p.user : "root";
+                    credentialId = p.credentialId : "";
+                    keyFile = p.keyFile : "";
+                    bindHost = p.bindHost : "127.0.0.1";
+                    bindPort = tonumber(p.bindPort) : 0;
+                    targetHost = p.targetHost : "127.0.0.1";
+                    targetPort = tonumber(p.targetPort) : 80;
+                    autoStart = !!p.autoStart;
+                    running = false;
+                    activeConns = 0;
+                    totalConns = 0;
+                    bytesIn = 0;
+                    bytesOut = 0;
+                });
+            }
+        }
+        return out;
+    };
+
+    // ---- 1. SSH Tunnel (-L / -R / -D) ----
+    gw.registerHandler("tunnel.list", function(cid, reqId, p) {
+        owner.replyOk(cid, reqId, { tunnels = buildTunnelListPayload(owner) });
+    });
+
+    gw.registerHandler("tunnel.upsert", function(cid, reqId, p) {
+        var item = p.tunnel : p;
+        var list = loadTunnelProfiles();
+        var id = item.id;
+        var saved = null;
+        if(id && #id > 0) {
+            for(i = 1; #list; 1) {
+                if(list[i].id == id) {
+                    for(k, v in item) {
+                        if(k != "password" && k != "passphrase") list[i][k] = v;
+                    }
+                    saved = list[i];
+                    break;
+                }
+            }
+        }
+        if(!saved) {
+            saved = {
+                id = (id && #id > 0) ? id : ..ditterm.store.newId("tun");
+                name = ..string.trim(tostring(item.name : "SSH Tunnel"));
+                mode = ..string.lower(tostring(item.mode : "local"));
+                host = ..string.trim(tostring(item.host : ""));
+                port = tonumber(item.port) : 22;
+                user = ..string.trim(tostring(item.user : "root"));
+                credentialId = item.credentialId : "";
+                keyFile = item.keyFile : "";
+                bindHost = item.bindHost : "127.0.0.1";
+                bindPort = tonumber(item.bindPort) : 0;
+                targetHost = item.targetHost : "127.0.0.1";
+                targetPort = tonumber(item.targetPort) : 80;
+                autoStart = !!item.autoStart;
+            };
+            ..table.push(list, saved);
+        }
+        saveTunnelProfiles(list);
+        owner.replyOk(cid, reqId, { tunnel = saved; tunnels = buildTunnelListPayload(owner) });
+    });
+
+    gw.registerHandler("tunnel.delete", function(cid, reqId, p) {
+        if(owner.tunnels[p.id]) {
+            try { owner.tunnels[p.id].stop(); } catch(e) {}
+            owner.tunnels[p.id] = null;
+        }
+        var list = loadTunnelProfiles();
+        var kept = {};
+        for(i = 1; #list; 1) {
+            if(list[i].id != p.id) ..table.push(kept, list[i]);
+        }
+        saveTunnelProfiles(kept);
+        owner.replyOk(cid, reqId, { tunnels = buildTunnelListPayload(owner) });
+    });
+
+    gw.registerHandler("tunnel.start", function(cid, reqId, p) {
+        var cfg = {};
+        var list = loadTunnelProfiles();
+        for(i = 1; #list; 1) {
+            if(list[i].id == p.id) {
+                for(k, v in list[i]) cfg[k] = v;
+                break;
+            }
+        }
+        for(k, v in p) {
+            if(v !== null && k != "id") cfg[k] = v;
+        }
+        cfg.id = p.id : cfg.id : ..ditterm.store.newId("tun");
+
+        if(owner.tunnels[cfg.id]) {
+            try { owner.tunnels[cfg.id].stop(); } catch(e) {}
+            owner.tunnels[cfg.id] = null;
+        }
+        var tun = ..ditterm.sshTunnel(cfg);
+        var ok, err = tun.start();
+        if(!ok) {
+            if(err == "HOST_KEY_CONFIRM_REQUIRED" && tun.hostKeyPending) {
+                return owner.replyOk(cid, reqId, {
+                    needHostKeyConfirm = true;
+                    hostKey = tun.hostKeyPending;
+                });
+            }
+            return owner.replyErr(cid, reqId, err);
+        }
+
+        owner.tunnels[cfg.id] = tun;
+        owner.replyOk(cid, reqId, { status = tun.getStatus(); tunnels = buildTunnelListPayload(owner) });
+    });
+
+    gw.registerHandler("tunnel.stop", function(cid, reqId, p) {
+        var tun = owner.tunnels[p.id];
+        owner.tunnels[p.id] = null;
+        if(tun) {
+            try { tun.stop(); } catch(e) {}
+        }
+        owner.replyOk(cid, reqId, { tunnels = buildTunnelListPayload(owner) });
+    });
+
+    // ---- 2. Remote Host Live Monitor (F7.1) ----
+    gw.registerHandler("monitor.sample", function(cid, reqId, p) {
+        var termId = p.termId;
+        var mon = owner.monitors[termId];
+        if(!mon) {
+            var t = owner.terms[termId];
+            var cfg = (t && t.sshConfig) ? t.sshConfig : p;
+            if(!cfg || !cfg.host) return owner.replyErr(cid, reqId, "找不到关联的 SSH 连接配置");
+            mon = ..ditterm.sshMonitor(cfg);
+            owner.monitors[termId] = mon;
+        }
+        var metrics, err = mon.sample();
+        if(!metrics) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, metrics);
+    });
+
+    gw.registerHandler("monitor.stop", function(cid, reqId, p) {
+        var mon = owner.monitors[p.termId];
+        owner.monitors[p.termId] = null;
+        if(mon) try { mon.close(); } catch(e) {}
+        owner.replyOk(cid, reqId, { ok = true });
+    });
+
+    // ---- 3. Macros, Snippets & DIT Multi-Language Scripts ----
+    gw.registerHandler("auto.load", function(cid, reqId, p) {
+        owner.replyOk(cid, reqId, {
+            doc = ..ditterm.automation.loadDoc();
+            langs = ..dit.langs();
+        });
+    });
+
+    gw.registerHandler("auto.snippetUpsert", function(cid, reqId, p) {
+        var doc = ..ditterm.automation.upsertSnippet(p.snippet : p);
+        owner.replyOk(cid, reqId, { doc = doc });
+    });
+
+    gw.registerHandler("auto.snippetDelete", function(cid, reqId, p) {
+        var doc = ..ditterm.automation.deleteSnippet(p.id);
+        owner.replyOk(cid, reqId, { doc = doc });
+    });
+
+    gw.registerHandler("auto.macroUpsert", function(cid, reqId, p) {
+        var doc = ..ditterm.automation.upsertMacro(p.macro : p);
+        owner.replyOk(cid, reqId, { doc = doc });
+    });
+
+    gw.registerHandler("auto.macroDelete", function(cid, reqId, p) {
+        var doc = ..ditterm.automation.deleteMacro(p.id);
+        owner.replyOk(cid, reqId, { doc = doc });
+    });
+
+    gw.registerHandler("auto.scriptUpsert", function(cid, reqId, p) {
+        var doc = ..ditterm.automation.upsertScript(p.script : p);
+        owner.replyOk(cid, reqId, { doc = doc });
+    });
+
+    gw.registerHandler("auto.scriptDelete", function(cid, reqId, p) {
+        var doc = ..ditterm.automation.deleteScript(p.id);
+        owner.replyOk(cid, reqId, { doc = doc });
+    });
+
+    gw.registerHandler("auto.runScript", function(cid, reqId, p) {
+        var res = ..ditterm.automation.runScript(p.lang, p.code);
+        owner.replyOk(cid, reqId, res);
+    });
+
+    // ---- 4. Built-in Network & Ops Toolbox ----
+    gw.registerHandler("tools.ping", function(cid, reqId, p) {
+        var res, err = ..ditterm.netTools.ping(p.host, p.count, p.timeoutMs, p.intervalMs);
+        if(!res) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, res);
+    });
+
+    gw.registerHandler("tools.pingStart", function(cid, reqId, p) {
+        var pingId = p.pingId : ..ditterm.store.newId("ping");
+        if(p.prevPingId) {
+            var oldRec = owner.pings[p.prevPingId];
+            owner.pings[p.prevPingId] = null;
+            try { if(oldRec && oldRec.stream) oldRec.stream.close(); } catch(e) {}
+        }
+        var st = ..ditterm.netTools.pingStream(p.host, p.count, p.timeoutMs, p.intervalMs);
+        var ok, err = st.start();
+        if(!ok) return owner.replyErr(cid, reqId, err);
+        owner.pings[pingId] = { stream = st; ownerCid = cid };
+        owner.replyOk(cid, reqId, {
+            pingId = pingId;
+            host = st.host;
+            resolvedIp = st.resolvedIp;
+            count = st.count;
+            intervalMs = st.intervalMs;
+        });
+    });
+
+    gw.registerHandler("tools.pingStop", function(cid, reqId, p) {
+        var pid = tostring(p.pingId : "");
+        var rec = owner.pings[pid];
+        owner.pings[pid] = null;
+        var summary = null;
+        if(rec && rec.stream) {
+            summary = rec.stream.getSummary();
+            try { rec.stream.close(); } catch(e) {}
+        }
+        owner.pushToOwner(cid, {
+            type = "tools.pingDone";
+            pingId = pid;
+            stopped = true;
+            summary = summary;
+        });
+        owner.replyOk(cid, reqId, { ok = true; summary = summary });
+    });
+
+    gw.registerHandler("tools.tracert", function(cid, reqId, p) {
+        var res, err = ..ditterm.netTools.tracert(p.host, p.maxHops, p.timeoutMs);
+        if(!res) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, res);
+    });
+
+    gw.registerHandler("tools.dns", function(cid, reqId, p) {
+        var res, err = ..ditterm.netTools.dnsQuery(p.domain, p.qtype, p.server, p.allowInsecure);
+        if(!res) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, res);
+    });
+
+    gw.registerHandler("tools.scanPorts", function(cid, reqId, p) {
+        var res, err = ..ditterm.netTools.scanPorts(p.target, p.ports, p.timeoutMs);
+        if(!res) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, res);
+    });
+
+    gw.registerHandler("tools.localNet", function(cid, reqId, p) {
+        owner.replyOk(cid, reqId, {
+            adapters = ..ditterm.netTools.localAdapters();
+            ports = ..ditterm.netTools.localPorts(!!p.listenOnly);
+        });
+    });
+
+    gw.registerHandler("tools.crypto", function(cid, reqId, p) {
+        var res, err = ..ditterm.netTools.cryptoToolkit(p.op, p.input, p.length);
+        if(!res) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, res);
+    });
+
+    gw.registerHandler("tools.readLocalFile", function(cid, reqId, p) {
+        var fpath = tostring(p.path : "");
+        if(#fpath == 0 || !..io.exist(fpath)) return owner.replyErr(cid, reqId, "文件不存在");
+        var data = ..string.load(fpath);
+        if(data === null) return owner.replyErr(cid, reqId, "读取文件失败");
+        owner.replyOk(cid, reqId, { path = fpath; b64 = ..base64.encode(data, 0) });
+    });
+
+    gw.registerHandler("dialog.pickFolder", function(cid, reqId, p) {
+        var chosen = pickFolderDialog(p.title);
+        owner.replyOk(cid, reqId, { path = chosen : "" });
+    });
+
+    // ---- 5. Built-In HTTP/WebDAV File Sharing Server (F8.1) ----
+    gw.registerHandler("share.status", function(cid, reqId, p) {
+        owner.replyOk(cid, reqId, owner.shareSrv.getStatus());
+    });
+
+    gw.registerHandler("share.start", function(cid, reqId, p) {
+        var ok, stOrErr = owner.shareSrv.start(p);
+        if(!ok) return owner.replyErr(cid, reqId, stOrErr);
+        owner.replyOk(cid, reqId, stOrErr);
+    });
+
+    gw.registerHandler("share.stop", function(cid, reqId, p) {
+        owner.shareSrv.stop();
+        owner.replyOk(cid, reqId, owner.shareSrv.getStatus());
+    });
+};

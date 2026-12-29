@@ -1,0 +1,255 @@
+// DIT DitTerm Automation Engine: Command Snippets, Macros & Multi-Language DIT Script Runner (aardio / Lua / JS / PHP / Teal)
+// Persists under data/automation.json and executes scripts inside DIT's native multi-language VM (`dit.eval`).
+
+import JSON;
+import ditterm.store;
+
+namespace ditterm.automation;
+
+var autoPath = function() {
+    return ..io.joinpath(..ditterm.store.getDataDir(), "automation.json");
+};
+
+var defaultDoc = function() {
+    return {
+        version = 1;
+        snippets = {
+            { id = "snp_sysinfo"; group = "Linux"; name = "系统概览 (OS / CPU / Mem)"; command = "uname -a && lscpu | head -n 5 && free -h && df -h /"; appendEnter = true };
+            { id = "snp_ports"; group = "Network"; name = "查看监听端口 (ss/netstat)"; command = "ss -tulpn 2>/dev/null || netstat -tulpn"; appendEnter = true };
+            { id = "snp_docker"; group = "Docker"; name = "Docker 容器状态"; command = "docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'"; appendEnter = true };
+            { id = "snp_ps_top"; group = "Linux"; name = "CPU Top 10 进程"; command = "ps aux --sort=-%cpu | head -n 11"; appendEnter = true };
+            { id = "snp_git"; group = "Dev"; name = "Git 状态与近期提交"; command = "git status -sb && git log --oneline -n 5"; appendEnter = true };
+            { id = "snp_win_ip"; group = "Windows"; name = "本机网络与端口 (PowerShell)"; command = "Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceAlias,IPAddress"; appendEnter = true };
+        };
+        macros = {
+            {
+                id = "mac_demo_check";
+                name = "Linux 快速巡检宏";
+                hotkey = "";
+                steps = {
+                    { text = 'whoami && hostname\r'; delayMs = 200 };
+                    { text = 'uptime && free -m\r'; delayMs = 250 };
+                };
+            };
+        };
+        scripts = {
+            {
+                id = "scr_aardio_ping";
+                name = "批量 Ping & DNS 巡检 (aardio)";
+                lang = "aardio";
+                code = '// 使用 DIT 原生 aardio + icmp.ping + dns 库批量巡检\nimport icmp.ping;\nimport dns;\n\nvar targets = { "127.0.0.1"; "223.5.5.5" };\nvar p = icmp.ping();\np.timeout = 1000;\nfor(i = 1; #targets; 1) {\n    var ok = p.perform(targets[i]);\n    io.print(targets[i], ok ? ("OK rtt=" ++ tostring(p.echoReply.roundTripTime) ++ "ms") : "TIMEOUT");\n}\np.close();\nreturn "Done (" ++ tostring(#targets) ++ " hosts)";\n';
+            };
+            {
+                id = "scr_lua_inspect";
+                name = "日志关键词统计示例 (Lua 5.5)";
+                lang = "lua";
+                code = '-- 使用 DIT 同 VM Lua 5.5 运行本地文本分析\nlocal sample = { "INFO started", "WARN slow query", "ERROR timeout", "INFO ok", "ERROR retry" }\nlocal stats = {}\nfor _, line in ipairs(sample) do\n    local lvl = line:match("^(%u+)") or "OTHER"\n    stats[lvl] = (stats[lvl] or 0) + 1\nend\nfor k, v in pairs(stats) do\n    print(k, "=", v)\nend\nreturn "Lua analysis complete"\n';
+            };
+            {
+                id = "scr_js_json";
+                name = "运维 JSON 数据转换 (JS)";
+                lang = "js";
+                code = '// 使用 DIT 内置 JS 引擎处理结构化配置\nvar hosts = [\n  { name: "web-01", cpu: 32, mem: 64 },\n  { name: "db-01", cpu: 85, mem: 91 }\n];\nfor (var i = 0; i < hosts.length; i++) {\n  var h = hosts[i];\n  var status = (h.cpu > 80 || h.mem > 80) ? "ALERT" : "OK";\n  console.log(h.name, "CPU=" + h.cpu + "%", "MEM=" + h.mem + "%", "->", status);\n}\nreturn "Checked " + hosts.length + " nodes";\n';
+            };
+        };
+    };
+};
+
+loadDoc = function() {
+    var p = autoPath();
+    if(!..io.exist(p)) {
+        var doc = defaultDoc();
+        ..string.save(p, ..JSON.stringify(doc, true));
+        return doc;
+    }
+    var txt = ..string.load(p);
+    var parsed = txt ? ..JSON.tryParse(txt) : null;
+    if(..type(parsed) != "table") return defaultDoc();
+    if(..type(parsed.snippets) != "table") parsed.snippets = {};
+    if(..type(parsed.macros) != "table") parsed.macros = {};
+    if(..type(parsed.scripts) != "table") parsed.scripts = {};
+    return parsed;
+};
+
+saveDoc = function(doc) {
+    var p = autoPath();
+    ..ditterm.store.atomicWrite(p, ..JSON.stringify(doc, true));
+    return doc;
+};
+
+// Snippets CRUD
+upsertSnippet = function(payload) {
+    var doc = loadDoc();
+    var id = payload.id;
+    if(id && #id > 0) {
+        for(i = 1; #doc.snippets; 1) {
+            if(doc.snippets[i].id == id) {
+                for(k, v in payload) doc.snippets[i][k] = v;
+                saveDoc(doc);
+                return doc;
+            }
+        }
+    }
+    var item = {
+        id = (id && #id > 0) ? id : ..ditterm.store.newId("snp");
+        group = ..string.trim(tostring(payload.group : "General"));
+        name = ..string.trim(tostring(payload.name : "Snippet"));
+        command = tostring(payload.command : "");
+        appendEnter = (payload.appendEnter !== false);
+    };
+    if(#item.group == 0) item.group = "General";
+    ..table.push(doc.snippets, item);
+    saveDoc(doc);
+    return doc;
+};
+
+deleteSnippet = function(id) {
+    var doc = loadDoc();
+    var kept = {};
+    for(i = 1; #doc.snippets; 1) {
+        if(doc.snippets[i].id != id) ..table.push(kept, doc.snippets[i]);
+    }
+    doc.snippets = kept;
+    saveDoc(doc);
+    return doc;
+};
+
+// Macros CRUD
+upsertMacro = function(payload) {
+    var doc = loadDoc();
+    var id = payload.id;
+    if(id && #id > 0) {
+        for(i = 1; #doc.macros; 1) {
+            if(doc.macros[i].id == id) {
+                for(k, v in payload) doc.macros[i][k] = v;
+                saveDoc(doc);
+                return doc;
+            }
+        }
+    }
+    var item = {
+        id = (id && #id > 0) ? id : ..ditterm.store.newId("mac");
+        name = ..string.trim(tostring(payload.name : "Macro"));
+        hotkey = tostring(payload.hotkey : "");
+        steps = (..type(payload.steps) == "table") ? payload.steps : {};
+    };
+    ..table.push(doc.macros, item);
+    saveDoc(doc);
+    return doc;
+};
+
+deleteMacro = function(id) {
+    var doc = loadDoc();
+    var kept = {};
+    for(i = 1; #doc.macros; 1) {
+        if(doc.macros[i].id != id) ..table.push(kept, doc.macros[i]);
+    }
+    doc.macros = kept;
+    saveDoc(doc);
+    return doc;
+};
+
+// Scripts CRUD
+upsertScript = function(payload) {
+    var doc = loadDoc();
+    var id = payload.id;
+    if(id && #id > 0) {
+        for(i = 1; #doc.scripts; 1) {
+            if(doc.scripts[i].id == id) {
+                for(k, v in payload) doc.scripts[i][k] = v;
+                saveDoc(doc);
+                return doc;
+            }
+        }
+    }
+    var item = {
+        id = (id && #id > 0) ? id : ..ditterm.store.newId("scr");
+        name = ..string.trim(tostring(payload.name : "Script"));
+        lang = ..string.lower(tostring(payload.lang : "aardio"));
+        code = tostring(payload.code : "");
+    };
+    ..table.push(doc.scripts, item);
+    saveDoc(doc);
+    return doc;
+};
+
+deleteScript = function(id) {
+    var doc = loadDoc();
+    var kept = {};
+    for(i = 1; #doc.scripts; 1) {
+        if(doc.scripts[i].id != id) ..table.push(kept, doc.scripts[i]);
+    }
+    doc.scripts = kept;
+    saveDoc(doc);
+    return doc;
+};
+
+// Execute script inside DIT's native multi-language VM (`dit.eval`) with captured logs & timing
+runScript = function(lang, code) {
+    lang = ..string.lower(..string.trim(tostring(lang : "aardio")));
+    code = tostring(code : "");
+    if(#code == 0) return { ok = false; error = "脚本内容不能为空" };
+
+    var logs = {};
+    var prevLogFn = ..shared.dittermLog;
+    ..shared.dittermLog = function(...) {
+        var args = { ... };
+        var parts = {};
+        for(i = 1; #args; 1) {
+            if(args[i] !== null) ..table.push(parts, tostring(args[i]));
+        }
+        if(#parts > 0) ..table.push(logs, ..string.join(parts, " "));
+    };
+
+    var wrapped = code;
+    if(lang == "lua" || lang == "lua54") {
+        wrapped = 'local print = function(...) if shared and shared.dittermLog then shared.dittermLog(...) end end\n' ++ code;
+    } elseif(lang == "teal") {
+        wrapped = 'local function print(...) if shared and shared.dittermLog then shared.dittermLog(...) end end\n' ++ code;
+    } elseif(lang == "js") {
+        wrapped = 'var console = { log: function(a,b,c,d,e){ shared.dittermLog(a,b,c,d,e); } };\nfunction log(a,b,c,d,e){ shared.dittermLog(a,b,c,d,e); }\n' ++ code;
+    } elseif(lang == "php") {
+        // Capture echo/print output for inline PHP scripts while preserving explicit return values
+        var trimmedPhp = ..string.trim(code);
+        var lowerPhp = ..string.lower(trimmedPhp);
+        var hasNs = (..string.indexOf(lowerPhp, "namespace ") !== null || ..string.indexOf(lowerPhp, "use ") !== null);
+        if(!hasNs) {
+            var body = trimmedPhp;
+            if(..string.startsWith(body, "<?php")) body = ..string.slice(body, 6);
+            elseif(..string.startsWith(body, "<?")) body = ..string.slice(body, 3);
+            if(..string.endsWith(body, "?>")) body = ..string.slice(body, 1, #body - 2);
+            wrapped = '<?php ob_start(); $__dit_ret = (function(){\n' ++ body ++ '\n})(); $__dit_out = ob_get_clean(); return ($__dit_ret !== null) ? $__dit_ret : $__dit_out;';
+        }
+    }
+
+    var origIoPrint = ..io.print;
+    if(lang == "aardio" || lang == "aardio-jit") {
+        ..io.print = ..shared.dittermLog;
+    }
+
+    var t0 = ..time.tick();
+    var ok, res = call(..dit.eval, ..dit, lang, wrapped);
+    var elapsed = ..time.tick() - t0;
+
+    ..io.print = origIoPrint;
+    ..shared.dittermLog = prevLogFn;
+
+    if(!ok) {
+        return {
+            ok = false;
+            lang = lang;
+            elapsedMs = elapsed;
+            logs = logs;
+            error = tostring(res);
+        };
+    }
+
+    var resultText = (res === null) ? "" : ((..type(res) == "table") ? ..JSON.stringify(res, true) : tostring(res));
+    return {
+        ok = true;
+        lang = lang;
+        elapsedMs = elapsed;
+        logs = logs;
+        result = resultText;
+    };
+};

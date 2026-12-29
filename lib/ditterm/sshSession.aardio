@@ -1,0 +1,277 @@
+// DIT DitTerm Protocol: SSH-2 Interactive Terminal Session (powered by DIT lib/aardio/ssh + hpsocket.tcpPullClient)
+// Supports Password / PublicKey / Keyboard-Interactive, Known Hosts TOFU, SOCKS5 Proxy, KeepAlive & Follow-Folder CWD detection.
+
+import ssh;
+import ssh.knownHosts;
+import ssh.key;
+import ssh.wire;
+import base64;
+import ditterm.store;
+import ditterm.vault;
+
+namespace ditterm;
+
+var _wire = ..ssh.wire;
+var _kh   = ..ssh.knownHosts;
+
+var knownHostsPath = function() {
+    return ..io.joinpath(..ditterm.store.getDataDir(), "known_hosts");
+};
+
+var urlDecodeUtf8 = function(s) {
+    var decoded = ..string.replace(tostring(s : ""), "[%]([0-9A-Fa-f][0-9A-Fa-f])", function(hex) {
+        var b = tonumber(hex, 16);
+        if(b === null || b == 0) return "";
+        return ..string.pack(b);
+    });
+    return decoded;
+};
+
+var resolveAuthOptions = function(cfg) {
+    var o = {};
+    for(k, v in cfg) o[k] = v;
+
+    // Resolve credential from encrypted Vault if credentialId is specified
+    if(o.credentialId && #o.credentialId > 0) {
+        var cred = ..ditterm.vault.getCredential(o.credentialId);
+        if(cred) {
+            if((!o.user || #o.user == 0) && cred.username && #cred.username > 0) {
+                o.user = cred.username;
+            }
+            if(cred.kind == "passphrase") {
+                if(!o.passphrase || #o.passphrase == 0) o.passphrase = cred.secret;
+            } else {
+                if(o.password === null || #tostring(o.password) == 0) o.password = cred.secret;
+            }
+        }
+    }
+    return o;
+};
+
+// DT-06: Shared strict host-key & complete auth builder reused by sshSession, sftpSession, sshTunnel & sshMonitor
+var buildConnectConfig = function(o, selfRef, strictOnly) {
+    var host = ..string.trim(tostring(o.host : ""));
+    var port = tonumber(o.port) : 22;
+    var user = ..string.trim(tostring(o.user : "root"));
+    var khFile = knownHostsPath();
+    var entries = _kh.loadFile(khFile);
+    var trustAction = strictOnly ? "" : (o.hostKeyAction : "");
+
+    var connectCfg = {
+        host = host;
+        port = port;
+        user = user;
+        timeout = tonumber(o.timeout) : 12000;
+        hostKeyPolicy = "strict";
+        knownHostsFile = khFile;
+        proxy = (o.proxy && #..string.trim(o.proxy) > 0) ? ..string.trim(o.proxy) : null;
+        onHostKey = function(h, p, keyType, keyBlob, fp) {
+            var status = _kh.checkEntries(entries, h, p, keyType, keyBlob);
+            if(status == "match") return true;
+            if(trustAction == "ignore") return true;
+            if(trustAction == "trust") {
+                _kh.appendFile(khFile, h, p, keyType, keyBlob);
+                return true;
+            }
+            if(selfRef) {
+                selfRef.hostKeyPending = {
+                    host = h;
+                    port = p;
+                    keyType = keyType;
+                    fingerprint = fp;
+                    status = status; // "unknown" | "mismatch"
+                    keyBlobB64 = ..base64.encode(keyBlob, 0);
+                };
+            }
+            return false;
+        };
+    };
+
+    if(o.keyFile && #..string.trim(o.keyFile) > 0) {
+        connectCfg.keyFile = ..string.trim(o.keyFile);
+        if(o.passphrase && #tostring(o.passphrase) > 0) {
+            connectCfg.passphrase = tostring(o.passphrase);
+        }
+    }
+    if(o.privateKey && #tostring(o.privateKey) > 0) {
+        connectCfg.privateKey = tostring(o.privateKey);
+        if(o.passphrase && #tostring(o.passphrase) > 0) {
+            connectCfg.passphrase = tostring(o.passphrase);
+        }
+    }
+    if(o.password !== null && #tostring(o.password) > 0) {
+        connectCfg.password = tostring(o.password);
+    }
+    return connectCfg;
+};
+
+class sshSession {
+    ctor(opts) {
+        this.opts = resolveAuthOptions(opts : {});
+        this.client = null;
+        this.ch = null;
+        this.closed = false;
+        this.exitCode = 0;
+        this.hostKeyPending = null;
+        this.fingerprint = null;
+        this.keepAliveMs = (tonumber(this.opts.keepAliveSec) : 30) * 1000;
+        this.lastKeepAliveTick = ..time.tick();
+        this.lastCwd = null;
+        this.onCwdChange = opts ? opts.onCwdChange : null;
+        this.tailBuf = "";
+    };
+
+    connect = function() {
+        var o = this.opts;
+        var host = ..string.trim(tostring(o.host : ""));
+        var port = tonumber(o.port) : 22;
+        if(#host == 0) return false, "SSH 主机地址不能为空";
+
+        this.hostKeyPending = null;
+        var cli = ..ssh.client();
+        var connectCfg = buildConnectConfig(o, this, false);
+
+        var ok, err = cli.connect(connectCfg);
+        if(!ok) {
+            if(this.hostKeyPending) {
+                return false, "HOST_KEY_CONFIRM_REQUIRED";
+            }
+            var emsg = tostring(err : "");
+            if(#emsg == 0) emsg = "SSH 连接被拒绝或超时 (" ++ host ++ ":" ++ tostring(port) ++ ")";
+            return false, emsg;
+        }
+
+        var ch, shErr = cli.openShell({
+            term = o.term : "xterm-256color";
+            cols = tonumber(o.cols) : 100;
+            rows = tonumber(o.rows) : 30;
+        });
+        if(!ch) {
+            cli.close();
+            return false, shErr : "打开 SSH 交互 Shell 失败";
+        }
+
+        this.client = cli;
+        this.ch = ch;
+        this.fingerprint = cli.hostFingerprint();
+        this.lastKeepAliveTick = ..time.tick();
+
+        // Optional startup command after login
+        if(o.startupCmd && #..string.trim(o.startupCmd) > 0) {
+            ch.write(..string.trim(o.startupCmd) ++ '\n');
+        }
+        return true;
+    };
+
+    write = function(data) {
+        if(this.closed || !this.ch) return false;
+        var ok = this.ch.write(data);
+        return ok;
+    };
+
+    resize = function(cols, rows) {
+        if(this.closed || !this.ch) return false;
+        return this.ch.resizePty(tonumber(cols) : 100, tonumber(rows) : 30);
+    };
+
+    // Detect OSC 7 (file://host/path) or OSC 0/2 title ("user@host: /path") for Follow Terminal Folder
+    _scanCwd = function(chunk) {
+        var buf = this.tailBuf ++ chunk;
+        if(#buf > 1024) buf = ..string.slice(buf, #buf - 1023);
+        this.tailBuf = buf;
+
+        // 1. Standard OSC 7: ESC ] 7 ; file://host/dir BEL or ESC \
+        var osc7Path = ..string.match(buf, '\x1b\\]7;file://[^/\x07\x1b]*(/[^\x07\x1b]+)');
+        if(osc7Path && #osc7Path > 0) {
+            // Full UTF-8 percent-decoding (supports spaces, Chinese & special chars)
+            osc7Path = ..string.trim(urlDecodeUtf8(osc7Path));
+            if(#osc7Path > 0 && osc7Path[1] == '/'# && ..string.indexOf(osc7Path, '\n') === null && ..string.indexOf(osc7Path, '\r') === null) {
+                if(osc7Path != this.lastCwd) {
+                    this.lastCwd = osc7Path;
+                    if(this.onCwdChange) this.onCwdChange(osc7Path);
+                }
+            }
+            return;
+        }
+
+        // 2. Common bash/zsh xterm title: ESC ] 0 ; user@host: /path BEL
+        var titlePath = ..string.match(buf, '\x1b\\][02];[^:\x07\x1b]+:\\s*(/[^\x07\x1b]+)');
+        if(titlePath && #titlePath > 0) {
+            titlePath = ..string.trim(titlePath);
+            if(#titlePath > 0 && #titlePath < 512 && titlePath[1] == '/'# && ..string.indexOf(titlePath, '\n') === null && ..string.indexOf(titlePath, '\r') === null) {
+                if(titlePath != this.lastCwd) {
+                    this.lastCwd = titlePath;
+                    if(this.onCwdChange) this.onCwdChange(titlePath);
+                }
+            }
+        }
+    };
+
+    // Non-blocking drain called from main hpsocket AIO tick loop
+    pollData = function(nowTick) {
+        if(this.closed || !this.client || !this.client.tr || !this.ch) {
+            return null, true, this.exitCode;
+        }
+        var tr = this.client.tr;
+        tr.drainPull();
+
+        var outParts = {};
+        while(#this.ch.stdoutBuf > 0) {
+            ..table.push(outParts, ..table.remove(this.ch.stdoutBuf, 1));
+        }
+        while(#this.ch.stderrBuf > 0) {
+            ..table.push(outParts, ..table.remove(this.ch.stderrBuf, 1));
+        }
+
+        while(#tr.rxQueue > 0) {
+            var pkt = ..table.remove(tr.rxQueue, 1);
+            if(!pkt || #pkt == 0) continue;
+            var mt = pkt[1];
+            if(mt == 1/*DISCONNECT*/) {
+                this.closed = true;
+                break;
+            }
+            if(mt == 2/*IGNORE*/ || mt == 4/*DEBUG*/ || mt == 7/*EXT_INFO*/) continue;
+            var kind, data = this.ch.handlePacket(pkt);
+            if((kind == "stdout" || kind == "stderr") && data && #data > 0) {
+                ..table.push(outParts, data);
+            } elseif(kind == "eof" || kind == "close") {
+                this.exitCode = this.ch.exitStatus : 0;
+                this.closed = true;
+                break;
+            }
+        }
+
+        // Periodic KeepAlive (SSH_MSG_IGNORE)
+        if(!this.closed && this.keepAliveMs > 0 && nowTick && (nowTick - this.lastKeepAliveTick >= this.keepAliveMs)) {
+            this.lastKeepAliveTick = nowTick;
+            try {
+                tr.sendPacket(_wire.Writer().byte(2/*SSH_MSG_IGNORE*/).str("keepalive").build());
+            } catch(e) {}
+        }
+
+        if(tr.closed || this.ch.closed) {
+            this.exitCode = this.ch.exitStatus : 0;
+            this.closed = true;
+        }
+
+        var joined = (#outParts > 0) ? ..string.join(outParts, "") : "";
+        if(#joined > 0) {
+            this._scanCwd(joined);
+        }
+        return joined, this.closed, this.exitCode;
+    };
+
+    close = function() {
+        if(this.closed && !this.client) return;
+        this.closed = true;
+        try { if(this.ch) this.ch.close(); } catch(e) {}
+        try { if(this.client) this.client.close(); } catch(e) {}
+        this.ch = null;
+        this.client = null;
+    };
+}
+
+sshSession.knownHostsPath = knownHostsPath;
+sshSession.resolveAuthOptions = resolveAuthOptions;
+sshSession.buildConnectConfig = buildConnectConfig;

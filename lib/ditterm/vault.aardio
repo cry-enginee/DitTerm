@@ -1,0 +1,378 @@
+// DIT DitTerm Vault: Encrypted Credential Manager (Windows DPAPI + Optional Master Password AES-256-GCM)
+// Protects SSH passwords & private key passphrases at rest under data/vault.json.
+
+import JSON;
+import base64;
+import crypt.protectData;
+import ditterm.store;
+
+namespace ditterm.vault;
+
+var _c = ..crypto;
+var _AAD = "ditterm-vault-v1";
+var DEFAULT_KDF_ROUNDS = 64;
+var IDLE_LOCK_MS = 15 * 60 * 1000; // Auto-lock unlocked master vault after 15 minutes idle
+
+var _unlockedKey = null;    // 32-byte raw AES key when master password mode is unlocked
+var _entriesCache = null;   // in-memory decrypted entries table
+var _lastAccessTick = 0;
+
+var checkIdleLock = function() {
+    if(_unlockedKey !== null && _lastAccessTick > 0) {
+        var now = ..time.tick();
+        if(now >= _lastAccessTick && (now - _lastAccessTick) > IDLE_LOCK_MS) {
+            _unlockedKey = null;
+            _entriesCache = null;
+            _lastAccessTick = 0;
+        }
+    }
+};
+
+var touchAccess = function() {
+    if(_unlockedKey !== null) _lastAccessTick = ..time.tick();
+};
+
+var vaultPath = function() {
+    return ..io.joinpath(..ditterm.store.getDataDir(), "vault.json");
+};
+
+var loadRawVault = function() {
+    var p = vaultPath();
+    if(!..io.exist(p)) {
+        return { version = 1; mode = "dpapi"; entries = {} };
+    }
+    var txt = ..string.load(p);
+    if(!txt || #..string.trim(txt) == 0) {
+        return { version = 1; mode = "dpapi"; entries = {} };
+    }
+    var doc = ..JSON.tryParse(txt);
+    if(..type(doc) != "table") {
+        // DT-07: Do NOT silently overwrite a corrupted vault file; preserve a backup and fail loudly
+        var bak = p ++ ".corrupt." ++ tostring(tonumber(..time()));
+        if(!..io.exist(bak)) ..string.save(bak, txt);
+        return null, "vault.json 已损坏（已备份至 " ++ bak ++ "），拒绝静默覆盖";
+    }
+    return doc;
+};
+
+var saveRawVault = function(doc) {
+    var p = vaultPath();
+    return ..ditterm.store.atomicWrite(p, ..JSON.stringify(doc, true));
+};
+
+var encryptDpapi = function(plain) {
+    if(!plain || #plain == 0) return "";
+    return ..crypt.protectData.encrypt(plain, "DitTerm", true) : "";
+};
+
+var decryptDpapi = function(hexStr) {
+    if(!hexStr || #hexStr == 0) return "";
+    var buf = ..crypt.protectData.decrypt(hexStr, true);
+    return buf ? tostring(buf) : "";
+};
+
+var deriveKey = function(password, saltBytes, rounds) {
+    return _c.bcryptPbkdf(tostring(password : ""), saltBytes, rounds : 16, 32);
+};
+
+var sealMasterDoc = function(entries, key32, saltBytes, rounds) {
+    var iv = _c.randomBytes(12);
+    var plain = ..JSON.stringify(entries : {});
+    var ct, tag = _c.aesGcmSeal(key32, iv, _AAD, plain);
+    return {
+        version = 1;
+        mode = "master";
+        kdf = "bcrypt_pbkdf";
+        rounds = rounds : 16;
+        salt = ..base64.encode(saltBytes, 0);
+        iv = ..base64.encode(iv, 0);
+        tag = ..base64.encode(tag, 0);
+        ciphertext = ..base64.encode(ct, 0);
+    };
+};
+
+var openMasterDoc = function(doc, key32) {
+    var iv = ..base64.decode(doc.iv : "");
+    var tag = ..base64.decode(doc.tag : "");
+    var ct = ..base64.decode(doc.ciphertext : "");
+    if(!iv || !tag || !ct || #iv != 12 || #tag != 16) return null, "corrupted vault";
+    var plain = _c.aesGcmOpen(key32, iv, _AAD, ct, tag);
+    if(!plain) return null, "invalid master password";
+    var parsed = ..JSON.tryParse(plain);
+    if(..type(parsed) != "table") return {};
+    return parsed;
+};
+
+var loadEntries = function() {
+    checkIdleLock();
+    var doc, derr = loadRawVault();
+    if(!doc) return null, derr;
+    if(doc.mode == "master") {
+        if(!_unlockedKey) return null, "vault is locked";
+        touchAccess();
+        if(_entriesCache !== null) return _entriesCache;
+        var entries, err = openMasterDoc(doc, _unlockedKey);
+        if(!entries) return null, err;
+        _entriesCache = entries;
+        return _entriesCache;
+    }
+    // DPAPI mode
+    var out = {};
+    var rawList = (..type(doc.entries) == "table") ? doc.entries : {};
+    for(i = 1; #rawList; 1) {
+        var e = rawList[i];
+        if(..type(e) == "table" && e.id) {
+            ..table.push(out, {
+                id = e.id;
+                name = e.name : "";
+                username = e.username : "";
+                kind = e.kind : "password";
+                secret = e.secretEnc ? decryptDpapi(e.secretEnc) : "";
+                notes = e.notes : "";
+                updatedAt = e.updatedAt : 0;
+            });
+        }
+    }
+    _entriesCache = out;
+    return out;
+};
+
+var persistEntries = function(entries) {
+    var doc, derr = loadRawVault();
+    if(!doc) return false, derr;
+    _entriesCache = entries;
+    if(doc.mode == "master") {
+        if(!_unlockedKey) return false, "vault is locked";
+        touchAccess();
+        var saltBytes = ..base64.decode(doc.salt : "");
+        var sealed = sealMasterDoc(entries, _unlockedKey, saltBytes, doc.rounds : DEFAULT_KDF_ROUNDS);
+        return saveRawVault(sealed);
+    }
+    var encList = {};
+    for(i = 1; #entries; 1) {
+        var e = entries[i];
+        ..table.push(encList, {
+            id = e.id;
+            name = e.name : "";
+            username = e.username : "";
+            kind = e.kind : "password";
+            secretEnc = encryptDpapi(e.secret : "");
+            notes = e.notes : "";
+            updatedAt = e.updatedAt : tonumber(..time());
+        });
+    }
+    return saveRawVault({
+        version = 1;
+        mode = "dpapi";
+        entries = encList;
+    });
+};
+
+status = function() {
+    checkIdleLock();
+    var doc, derr = loadRawVault();
+    if(!doc) {
+        return {
+            mode = "error";
+            hasMasterPassword = false;
+            locked = true;
+            count = 0;
+            error = derr;
+        };
+    }
+    var isMaster = (doc.mode == "master");
+    var locked = isMaster && (_unlockedKey === null);
+    var count = 0;
+    if(!locked) {
+        var list = loadEntries();
+        if(list) count = #list;
+    }
+    return {
+        mode = doc.mode : "dpapi";
+        hasMasterPassword = isMaster;
+        locked = locked;
+        count = count;
+    };
+};
+
+unlock = function(masterPassword) {
+    var doc, derr = loadRawVault();
+    if(!doc) return false, derr;
+    if(doc.mode != "master") return true, status();
+    var saltBytes = ..base64.decode(doc.salt : "");
+    if(!saltBytes || #saltBytes < 8) return false, "invalid vault salt";
+    var key32 = deriveKey(masterPassword, saltBytes, doc.rounds : 16);
+    var entries, err = openMasterDoc(doc, key32);
+    if(!entries) return false, err : "主密码错误";
+    _unlockedKey = key32;
+    _entriesCache = entries;
+    _lastAccessTick = ..time.tick();
+    return true, status();
+};
+
+lock = function() {
+    _unlockedKey = null;
+    _entriesCache = null;
+    _lastAccessTick = 0;
+    return status();
+};
+
+setMasterPassword = function(newPassword, oldPassword) {
+    newPassword = tostring(newPassword : "");
+    if(#newPassword < 8) return false, "主密码长度至少 8 位";
+    var doc, derr = loadRawVault();
+    if(!doc) return false, derr;
+    var entries;
+    if(doc.mode == "master") {
+        // DT-07: Always verify current master password even if vault is currently unlocked
+        var saltOld = ..base64.decode(doc.salt : "");
+        if(!saltOld || #saltOld < 8) return false, "invalid vault salt";
+        var oldKey = deriveKey(oldPassword, saltOld, doc.rounds : 16);
+        var verifiedEntries, verr = openMasterDoc(doc, oldKey);
+        if(!verifiedEntries) return false, "原主密码验证失败";
+        entries = verifiedEntries;
+    } else {
+        var loaded, lerr = loadEntries();
+        if(!loaded) return false, lerr;
+        entries = loaded;
+    }
+    var saltBytes = _c.randomBytes(16);
+    var key32 = deriveKey(newPassword, saltBytes, DEFAULT_KDF_ROUNDS);
+    var sealed = sealMasterDoc(entries, key32, saltBytes, DEFAULT_KDF_ROUNDS);
+    var ok, werr = saveRawVault(sealed);
+    if(!ok) return false, werr : "failed to write vault";
+    _unlockedKey = key32;
+    _entriesCache = entries;
+    _lastAccessTick = ..time.tick();
+    return true, status();
+};
+
+disableMasterPassword = function(currentPassword) {
+    var doc, derr = loadRawVault();
+    if(!doc) return false, derr;
+    if(doc.mode != "master") return true, status();
+    // DT-07: Always verify current master password before downgrading to DPAPI mode
+    var saltOld = ..base64.decode(doc.salt : "");
+    if(!saltOld || #saltOld < 8) return false, "invalid vault salt";
+    var curKey = deriveKey(currentPassword, saltOld, doc.rounds : 16);
+    var entries, verr = openMasterDoc(doc, curKey);
+    if(!entries) return false, "当前主密码验证失败";
+
+    var encList = {};
+    for(i = 1; #entries; 1) {
+        var e = entries[i];
+        ..table.push(encList, {
+            id = e.id;
+            name = e.name : "";
+            username = e.username : "";
+            kind = e.kind : "password";
+            secretEnc = encryptDpapi(e.secret : "");
+            notes = e.notes : "";
+            updatedAt = e.updatedAt : tonumber(..time());
+        });
+    }
+    var ok, werr = saveRawVault({ version = 1; mode = "dpapi"; entries = encList });
+    if(!ok) return false, werr : "failed to write vault";
+    _unlockedKey = null;
+    _lastAccessTick = 0;
+    _entriesCache = entries;
+    return true, status();
+};
+
+list = function() {
+    var entries, err = loadEntries();
+    if(!entries) return null, err;
+    var safe = {};
+    for(i = 1; #entries; 1) {
+        var e = entries[i];
+        ..table.push(safe, {
+            id = e.id;
+            name = e.name;
+            username = e.username;
+            kind = e.kind : "password";
+            hasSecret = (e.secret && #e.secret > 0) ? true : false;
+            notes = e.notes : "";
+            updatedAt = e.updatedAt : 0;
+        });
+    }
+    return safe;
+};
+
+var sanitizeEntry = function(e) {
+    return {
+        id = e.id;
+        name = e.name;
+        username = e.username;
+        kind = e.kind : "password";
+        hasSecret = (e.secret && #e.secret > 0) ? true : false;
+        notes = e.notes : "";
+        updatedAt = e.updatedAt : 0;
+    };
+};
+
+upsert = function(payload) {
+    var entries, err = loadEntries();
+    if(!entries) return null, err;
+    var now = tonumber(..time());
+    var id = payload.id;
+    if(id && #id > 0) {
+        for(i = 1; #entries; 1) {
+            if(entries[i].id == id) {
+                entries[i].name = payload.name : entries[i].name;
+                entries[i].username = (payload.username !== null) ? payload.username : entries[i].username;
+                entries[i].kind = payload.kind : entries[i].kind;
+                entries[i].notes = (payload.notes !== null) ? payload.notes : entries[i].notes;
+                if(payload.secret !== null && #tostring(payload.secret) > 0) {
+                    entries[i].secret = tostring(payload.secret);
+                }
+                entries[i].updatedAt = now;
+                var ok, perr = persistEntries(entries);
+                if(!ok) return null, perr;
+                return sanitizeEntry(entries[i]);
+            }
+        }
+    }
+    var item = {
+        id = (id && #id > 0) ? id : ..ditterm.store.newId("cred");
+        name = ..string.trim(tostring(payload.name : "Credential"));
+        username = tostring(payload.username : "");
+        kind = payload.kind : "password";
+        secret = tostring(payload.secret : "");
+        notes = tostring(payload.notes : "");
+        updatedAt = now;
+    };
+    ..table.push(entries, item);
+    var ok, perr = persistEntries(entries);
+    if(!ok) return null, perr;
+    return sanitizeEntry(item);
+};
+
+remove = function(id) {
+    var entries, err = loadEntries();
+    if(!entries) return false, err;
+    var kept = {};
+    var found = false;
+    for(i = 1; #entries; 1) {
+        if(entries[i].id == id) found = true;
+        else ..table.push(kept, entries[i]);
+    }
+    if(!found) return false, "credential not found";
+    persistEntries(kept);
+    return true;
+};
+
+getCredential = function(id) {
+    if(!id || #id == 0) return null;
+    var entries = loadEntries();
+    if(!entries) return null;
+    for(i = 1; #entries; 1) {
+        if(entries[i].id == id) return entries[i];
+    }
+    return null;
+};
+
+resetCache = function() {
+    _unlockedKey = null;
+    _entriesCache = null;
+    _lastAccessTick = 0;
+};

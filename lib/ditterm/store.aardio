@@ -1,0 +1,297 @@
+// DIT DitTerm Core: Portable Session, Folder, History & Settings Store
+// Persists cleanly under <appRoot>/data/ in portable JSON format with atomic write.
+
+import JSON;
+import fsys;
+
+namespace ditterm.store;
+
+var _rootDir = null;
+var _dataDir = null;
+
+init = function(rootDir) {
+    _rootDir = rootDir : ..io.fullpath(".");
+    _dataDir = ..io.joinpath(_rootDir, "data");
+    ..io.createDir(_dataDir);
+    return _dataDir;
+};
+
+getDataDir = function() {
+    if(!_dataDir) init();
+    return _dataDir;
+};
+
+atomicWrite = function(filePath, content) {
+    var tmpPath = filePath ++ ".tmp";
+    var ok = ..string.save(tmpPath, content);
+    if(!ok) return false, "write temp file failed";
+    // MoveFileExW(MOVEFILE_REPLACE_EXISTING) via fsys.move / Kernel32
+    var k32 = ::Kernel32;
+    var apiMoveEx = k32.api("MoveFileExW", "bool(ustring existing, ustring newName, INT flags)");
+    if(apiMoveEx) {
+        var moved = apiMoveEx(tmpPath, filePath, 0x1/*MOVEFILE_REPLACE_EXISTING*/ | 0x8/*MOVEFILE_WRITE_THROUGH*/);
+        if(moved) return true;
+    }
+    // Fallback
+    ..io.remove(filePath);
+    var saved = ..string.save(filePath, content);
+    ..io.remove(tmpPath);
+    return !!saved;
+};
+
+var readJsonFile = function(name, defaultVal) {
+    var path = ..io.joinpath(getDataDir(), name);
+    if(!..io.exist(path)) return defaultVal;
+    var raw = ..string.load(path);
+    if(!raw || #raw == 0) return defaultVal;
+    var parsed = ..JSON.tryParse(raw);
+    if(..type(parsed) != "table") return defaultVal;
+    return parsed;
+};
+
+var writeJsonFile = function(name, tbl) {
+    var path = ..io.joinpath(getDataDir(), name);
+    var json = ..JSON.stringify(tbl, true);
+    return atomicWrite(path, json);
+};
+
+// Generate unique IDs (CSPRNG-backed when available)
+var _idSeq = 0;
+newId = function(prefix) {
+    _idSeq = _idSeq + 1;
+    var tick = ..time.tick();
+    var rndHex = "";
+    if(..crypto && ..crypto.randomBytes) {
+        var rb = ..crypto.randomBytes(4);
+        if(rb && #rb == 4) rndHex = ..string.lower(..string.hex(rb));
+    }
+    if(#rndHex == 0) rndHex = tostring(..math.random(1000, 9999));
+    return (prefix : "id") ++ "_" ++ tostring(tick) ++ "_" ++ tostring(_idSeq) ++ "_" ++ rndHex;
+};
+
+// ---- Default Settings ----
+var defaultSettings = function() {
+    return {
+        theme = "mobaxterm-dark";
+        fontFamily = "'Cascadia Mono', 'JetBrains Mono', Consolas, 'Courier New', monospace";
+        fontSize = 14;
+        lineHeight = 1.2;
+        cursorStyle = "block";
+        cursorBlink = true;
+        scrollback = 5000;
+        copyOnSelect = true;
+        rightClickPaste = true;
+        sidebarVisible = true;
+        sidebarWidth = 260;
+        defaultShell = "powershell";
+        window = {
+            width = 1360;
+            height = 840;
+            maximized = false;
+        };
+    };
+};
+
+loadSettings = function() {
+    var def = defaultSettings();
+    var saved = readJsonFile("settings.json", null);
+    if(!saved) return def;
+    for(k, v in def) {
+        if(saved[k] === null) saved[k] = v;
+    }
+    if(..type(saved.window) != "table") saved.window = def.window;
+    return saved;
+};
+
+saveSettings = function(settings) {
+    var cur = loadSettings();
+    if(..type(settings) == "table") {
+        for(k, v in settings) {
+            cur[k] = v;
+        }
+    }
+    var ok, err = writeJsonFile("settings.json", cur);
+    return ok ? cur : null, err;
+};
+
+// ---- Sessions & Folders ----
+var defaultSessionsDoc = function() {
+    return {
+        version = 1;
+        folders = {
+            { id = "folder_local"; name = "Local Shells"; parentId = ""; expanded = true };
+            { id = "folder_remote"; name = "Remote Servers"; parentId = ""; expanded = true };
+        };
+        sessions = {
+            {
+                id = "sess_default_ps";
+                name = "PowerShell";
+                type = "local";
+                folderId = "folder_local";
+                shell = "powershell";
+                cwd = "";
+                icon = "powershell";
+                color = "#3b82f6";
+                createdAt = tonumber(..time());
+            };
+            {
+                id = "sess_default_cmd";
+                name = "Command Prompt (CMD)";
+                type = "local";
+                folderId = "folder_local";
+                shell = "cmd";
+                cwd = "";
+                icon = "cmd";
+                color = "#64748b";
+                createdAt = tonumber(..time());
+            };
+        };
+        recent = {};
+    };
+};
+
+loadSessionsDoc = function() {
+    var doc = readJsonFile("sessions.json", null);
+    if(!doc) {
+        doc = defaultSessionsDoc();
+        writeJsonFile("sessions.json", doc);
+        return doc;
+    }
+    if(..type(doc.folders) != "table") doc.folders = {};
+    if(..type(doc.sessions) != "table") doc.sessions = {};
+    if(..type(doc.recent) != "table") doc.recent = {};
+    return doc;
+};
+
+saveSessionsDoc = function(doc) {
+    return writeJsonFile("sessions.json", doc);
+};
+
+// Folder CRUD
+createFolder = function(name, parentId) {
+    var doc = loadSessionsDoc();
+    var folder = {
+        id = newId("fld");
+        name = ..string.trim(tostring(name : "New Folder"));
+        parentId = tostring(parentId : "");
+        expanded = true;
+    };
+    if(#folder.name == 0) folder.name = "New Folder";
+    ..table.push(doc.folders, folder);
+    saveSessionsDoc(doc);
+    return folder, doc;
+};
+
+renameFolder = function(folderId, newName) {
+    var doc = loadSessionsDoc();
+    var trimmed = ..string.trim(tostring(newName : ""));
+    if(#trimmed == 0) return null, "folder name cannot be empty";
+    for(i = 1; #doc.folders; 1) {
+        if(doc.folders[i].id == folderId) {
+            doc.folders[i].name = trimmed;
+            saveSessionsDoc(doc);
+            return doc.folders[i], doc;
+        }
+    }
+    return null, "folder not found";
+};
+
+deleteFolder = function(folderId) {
+    var doc = loadSessionsDoc();
+    var keptFolders = {};
+    var found = false;
+    for(i = 1; #doc.folders; 1) {
+        var f = doc.folders[i];
+        if(f.id == folderId) {
+            found = true;
+        } else {
+            if(f.parentId == folderId) f.parentId = "";
+            ..table.push(keptFolders, f);
+        }
+    }
+    if(!found) return false, "folder not found";
+    doc.folders = keptFolders;
+    // Move orphaned sessions to root
+    for(i = 1; #doc.sessions; 1) {
+        if(doc.sessions[i].folderId == folderId) {
+            doc.sessions[i].folderId = "";
+        }
+    }
+    saveSessionsDoc(doc);
+    return true, doc;
+};
+
+// Session CRUD
+upsertSession = function(payload) {
+    if(..type(payload) != "table") return null, "invalid session payload";
+    var doc = loadSessionsDoc();
+    var id = payload.id;
+    var now = tonumber(..time());
+
+    if(id && #id > 0) {
+        for(i = 1; #doc.sessions; 1) {
+            if(doc.sessions[i].id == id) {
+                var target = doc.sessions[i];
+                for(k, v in payload) {
+                    target[k] = v;
+                }
+                target.updatedAt = now;
+                saveSessionsDoc(doc);
+                return target, doc;
+            }
+        }
+    }
+
+    var item = {};
+    for(k, v in payload) item[k] = v;
+    item.id = (id && #id > 0) ? id : newId("sess");
+    item.name = ..string.trim(tostring(item.name : "New Session"));
+    if(#item.name == 0) item.name = "New Session";
+    item.type = item.type : "local";
+    item.folderId = tostring(item.folderId : "");
+    item.createdAt = now;
+    item.updatedAt = now;
+    ..table.push(doc.sessions, item);
+    saveSessionsDoc(doc);
+    return item, doc;
+};
+
+deleteSession = function(sessionId) {
+    var doc = loadSessionsDoc();
+    var kept = {};
+    var found = false;
+    for(i = 1; #doc.sessions; 1) {
+        if(doc.sessions[i].id == sessionId) {
+            found = true;
+        } else {
+            ..table.push(kept, doc.sessions[i]);
+        }
+    }
+    if(!found) return false, "session not found";
+    doc.sessions = kept;
+    saveSessionsDoc(doc);
+    return true, doc;
+};
+
+recordRecent = function(entry) {
+    if(..type(entry) != "table") return;
+    var doc = loadSessionsDoc();
+    var rec = {
+        id = entry.id : "";
+        name = entry.name : "Terminal";
+        type = entry.type : "local";
+        target = entry.target : "";
+        ts = tonumber(..time());
+    };
+    var next = { rec };
+    for(i = 1; #doc.recent; 1) {
+        var r = doc.recent[i];
+        if(r.name != rec.name || r.type != rec.type || r.target != rec.target) {
+            ..table.push(next, r);
+        }
+        if(#next >= 15) break;
+    }
+    doc.recent = next;
+    saveSessionsDoc(doc);
+    return next;
+};

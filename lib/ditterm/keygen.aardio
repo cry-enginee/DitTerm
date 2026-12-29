@@ -1,0 +1,213 @@
+// DIT DitTerm SSH KeyGen & Key Manager (MobaKeyGen-style Ed25519 OpenSSH v1 Key Generator & Inspector)
+// Generates real OpenSSH v1 PEM private keys + .pub public keys compatible with OpenSSH servers & ssh.key.
+
+import ssh.key;
+import ssh.wire;
+import base64;
+import fsys;
+import process.popen;
+import ditterm.store;
+
+namespace ditterm.keygen;
+
+var _c = ..crypto;
+var _wire = ..ssh.wire;
+var _key = ..ssh.key;
+
+// DT-12: Restrict private key NTFS ACL to current user only (compatible with OpenSSH strict permissions)
+var restrictPrivateKeyAcl = function(filePath) {
+    try {
+        var curUser = ..string.getenv("USERNAME");
+        if(!curUser || #curUser == 0) return;
+        var p = ..process.popen("icacls.exe", { filePath; "/inheritance:r"; "/grant:r"; curUser ++ ":F" });
+        if(p) {
+            p.waitOne();
+            p.close();
+        }
+    } catch(e) {}
+};
+
+var wrapBase6470 = function(b64) {
+    var lines = {};
+    var n = #b64;
+    var i = 1;
+    while(i <= n) {
+        var e = i + 69;
+        if(e > n) e = n;
+        ..table.push(lines, ..string.slice(b64, i, e));
+        i = e + 1;
+    }
+    return ..string.join(lines, '\n');
+};
+
+// Encode an Ed25519 keypair into standard OpenSSH v1 PEM format (`-----BEGIN OPENSSH PRIVATE KEY-----`)
+// Optionally encrypts the private section with aes256-ctr + bcrypt_pbkdf if passphrase is provided.
+encodeOpenSshEd25519 = function(keyObj, passphrase) {
+    var pubBlob = keyObj.pubBlob;
+    var pub32 = keyObj.pub32;
+    var priv64 = keyObj.priv64;
+    var comment = tostring(keyObj.comment : "ditterm-key");
+
+    var chk = _c.randomBytes(4);
+    var checkInt = ((chk[1] << 24) | (chk[2] << 16) | (chk[3] << 8) | chk[4]) & 0xFFFFFFFF;
+
+    var privW = _wire.Writer()
+        .u32(checkInt)
+        .u32(checkInt)
+        .str("ssh-ed25519")
+        .str(pub32)
+        .str(priv64)
+        .str(comment);
+
+    var privPlain = privW.build();
+    var blockSize = (passphrase && #passphrase > 0) ? 16 : 8;
+    var padIdx = 1;
+    while((#privPlain % blockSize) != 0) {
+        privPlain = privPlain ++ ..string.pack(padIdx);
+        padIdx += 1;
+    }
+
+    var cipherName = "none";
+    var kdfName = "none";
+    var kdfOpts = "";
+    var privBody = privPlain;
+
+    if(passphrase && #passphrase > 0) {
+        cipherName = "aes256-ctr";
+        kdfName = "bcrypt";
+        var salt = _c.randomBytes(16);
+        var rounds = 16;
+        kdfOpts = _wire.Writer().str(salt).u32(rounds).build();
+        var derived = _c.bcryptPbkdf(passphrase, salt, rounds, 48);
+        var aesKey = ..string.slice(derived, 1, 32);
+        var aesIv  = ..string.slice(derived, 33, 48);
+        var ct = _c.aesCtr(aesKey, aesIv, privPlain);
+        privBody = ct;
+    }
+
+    var full = 'openssh-key-v1\0' ++ _wire.Writer()
+        .str(cipherName)
+        .str(kdfName)
+        .str(kdfOpts)
+        .u32(1)
+        .str(pubBlob)
+        .str(privBody)
+        .build();
+
+    var pem = '-----BEGIN OPENSSH PRIVATE KEY-----\n'
+        ++ wrapBase6470(..base64.encode(full, 0))
+        ++ '\n-----END OPENSSH PRIVATE KEY-----\n';
+
+    var pubLine = "ssh-ed25519 " ++ ..base64.encode(pubBlob, 0) ++ " " ++ comment;
+    return pem, pubLine;
+};
+
+getKeysDir = function() {
+    var d = ..io.joinpath(..ditterm.store.getDataDir(), "keys");
+    ..io.createDir(d);
+    return d;
+};
+
+generateEd25519Key = function(opts) {
+    opts = opts : {};
+    var name = ..string.trim(tostring(opts.name : ("id_ed25519_" ++ tostring(tonumber(..time())))));
+    name = ..string.replace(name, '[/\\\\:*?"<>| ]', "_");
+    name = ..string.replace(name, '\r', "_");
+    name = ..string.replace(name, '\n', "_");
+    name = ..string.replace(name, '\0', "_");
+    var pDot = ..string.indexOf(name, "..");
+    while(pDot !== null) {
+        name = ..string.slice(name, 1, pDot - 1) ++ "_" ++ ..string.slice(name, pDot + 2);
+        pDot = ..string.indexOf(name, "..");
+    }
+    if(#name == 0 || name == "." || name == "..") name = "id_ed25519";
+    var comment = ..string.trim(tostring(opts.comment : (name ++ "@ditterm")));
+    var passphrase = (opts.passphrase && #tostring(opts.passphrase) > 0) ? tostring(opts.passphrase) : null;
+
+    var save = (opts.save !== false);
+    var privPath = "";
+    var pubPath = "";
+    if(save) {
+        var dir = getKeysDir();
+        privPath = ..io.joinpath(dir, name);
+        pubPath = privPath ++ ".pub";
+        // DT-12: Prevent accidental silent overwrite of existing private keys
+        if(!opts.overwrite && ..io.exist(privPath)) {
+            return null, "密钥文件已存在: " ++ name ++ "（如需覆盖请确认）";
+        }
+    }
+
+    var keyObj = _key.generateEd25519(comment);
+    var pem, pubLine = encodeOpenSshEd25519(keyObj, passphrase);
+
+    if(save) {
+        ..string.save(privPath, pem);
+        ..string.save(pubPath, pubLine ++ '\n');
+        restrictPrivateKeyAcl(privPath);
+    }
+
+    return {
+        name = name;
+        type = "ssh-ed25519";
+        comment = comment;
+        fingerprint = keyObj.fingerprint;
+        encrypted = passphrase ? true : false;
+        privateKeyPath = privPath;
+        publicKeyPath = pubPath;
+        publicKey = pubLine;
+        privateKeyPem = pem;
+    };
+};
+
+listKeys = function() {
+    var result = {};
+    var seen = {};
+    var scanDir = function(dir, sourceLabel) {
+        if(!dir || !..io.exist(dir)) return;
+        ..fsys.enum(dir, "*", function(dirName, fileName, fullPath, findData) {
+            if(!fileName || ..string.endsWith(..string.lower(fileName), ".pub")) return;
+            if(..string.endsWith(..string.lower(fileName), ".tmp")) return;
+            if(fileName == "known_hosts" || fileName == "config" || fileName == "authorized_keys") return;
+            var content = ..string.load(fullPath);
+            if(!content || ..string.indexOf(content, "PRIVATE KEY-----") === null) return;
+            if(seen[fullPath]) return;
+            seen[fullPath] = true;
+
+            var pubPath = fullPath ++ ".pub";
+            var pubLine = ..io.exist(pubPath) ? ..string.trim(..string.load(pubPath) : "") : "";
+            var fp = "";
+            var ktype = "openssh";
+            if(#pubLine > 0) {
+                var parsed = _key.parsePublicKey(pubLine);
+                if(parsed) {
+                    fp = parsed.fingerprint : "";
+                    ktype = parsed.type : ktype;
+                }
+            } else {
+                var parsedPriv = _key.parseOpenSshPrivateKey(content);
+                if(parsedPriv) {
+                    fp = parsedPriv.fingerprint : "";
+                    ktype = parsedPriv.type : ktype;
+                    if(parsedPriv.pubBlob) {
+                        pubLine = ktype ++ " " ++ ..base64.encode(parsedPriv.pubBlob, 0) ++ " " ++ (parsedPriv.comment : "");
+                    }
+                }
+            }
+            ..table.push(result, {
+                name = fileName;
+                source = sourceLabel;
+                path = fullPath;
+                type = ktype;
+                fingerprint = fp;
+                publicKey = pubLine;
+            });
+        }, false);
+    };
+
+    scanDir(getKeysDir(), "DitTerm");
+    var userProfile = ..string.getenv("USERPROFILE");
+    if(userProfile) {
+        scanDir(..io.joinpath(userProfile, ".ssh"), "~/.ssh");
+    }
+    return result;
+};

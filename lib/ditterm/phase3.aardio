@@ -1,0 +1,200 @@
+// DIT DitTerm Phase 3 RPC Module: Telnet, Raw TCP (hpsocket), Serial COM, FTP & RDP
+// Plugs cleanly into gateway.extraHandlers.
+
+import ditterm.store;
+import ditterm.telnetSession;
+import ditterm.serialSession;
+import ditterm.ftpSession;
+import ditterm.rdpSession;
+
+namespace ditterm.phase3;
+
+register = function(gw) {
+    // ---- 1. Telnet & Raw TCP (hpsocket.tcpPullClient) ----
+    gw.registerHandler("telnet.open", function(cid, reqId, p) {
+        var termId = p.termId : ..ditterm.store.newId("term");
+        if(owner.terms[termId]) owner.closeTerm(termId);
+
+        var isRaw = (..string.lower(tostring(p.type : "telnet")) == "raw");
+        var sess = ..ditterm.telnetSession({
+            host = p.host;
+            port = tonumber(p.port) : (isRaw ? 80 : 23);
+            rawMode = isRaw;
+            proxy = p.proxy;
+            timeout = p.timeout;
+            cols = p.cols : 100;
+            rows = p.rows : 30;
+        });
+
+        var ok, err = sess.connect();
+        if(!ok) return owner.replyErr(cid, reqId, err);
+
+        owner.terms[termId] = {
+            id = termId;
+            kind = isRaw ? "raw" : "telnet";
+            stream = sess;
+            ownerCid = cid;
+            startedAt = tonumber(..time());
+        };
+
+        var recent = ..ditterm.store.recordRecent({
+            id = p.sessionId : "";
+            name = p.name : ((isRaw ? "Raw " : "Telnet ") ++ (p.host : ""));
+            type = isRaw ? "raw" : "telnet";
+            target = (p.host : "") ++ ":" ++ tostring(sess.port);
+        });
+
+        owner.replyOk(cid, reqId, {
+            termId = termId;
+            host = sess.host;
+            port = sess.port;
+            recent = recent;
+        });
+    });
+
+    // ---- 2. Serial COM Port ----
+    gw.registerHandler("serial.listPorts", function(cid, reqId, p) {
+        owner.replyOk(cid, reqId, { ports = ..ditterm.serialSession.listPorts() });
+    });
+
+    gw.registerHandler("serial.open", function(cid, reqId, p) {
+        var termId = p.termId : ..ditterm.store.newId("term");
+        if(owner.terms[termId]) owner.closeTerm(termId);
+
+        var sess = ..ditterm.serialSession({
+            portName = p.portName : "COM1";
+            baudRate = tonumber(p.baudRate) : 115200;
+            dataBits = tonumber(p.dataBits) : 8;
+            parity = p.parity : "none";
+            stopBits = p.stopBits : "1";
+            flowControl = p.flowControl : "none";
+        });
+
+        var ok, err = sess.open();
+        if(!ok) return owner.replyErr(cid, reqId, err);
+
+        owner.terms[termId] = {
+            id = termId;
+            kind = "serial";
+            stream = sess;
+            ownerCid = cid;
+            startedAt = tonumber(..time());
+        };
+
+        var recent = ..ditterm.store.recordRecent({
+            id = p.sessionId : "";
+            name = p.name : (sess.portName ++ " (" ++ tostring(sess.baudRate) ++ ")");
+            type = "serial";
+            target = sess.portName ++ "@" ++ tostring(sess.baudRate);
+        });
+
+        owner.replyOk(cid, reqId, {
+            termId = termId;
+            portName = sess.portName;
+            baudRate = sess.baudRate;
+            recent = recent;
+        });
+    });
+
+    // ---- 3. FTP Browser ----
+    gw.registerHandler("ftp.connect", function(cid, reqId, p) {
+        var ftpId = p.ftpId : p.termId : ..ditterm.store.newId("ftp");
+        if(owner.ftps[ftpId]) {
+            try { owner.ftps[ftpId].close(); } catch(e) {}
+            owner.ftps[ftpId] = null;
+        }
+        var sess = ..ditterm.ftpSession(p);
+        var ok, cwdOrErr = sess.connect();
+        if(!ok) return owner.replyErr(cid, reqId, cwdOrErr);
+
+        owner.ftps[ftpId] = sess;
+        var listing, lerr = sess.listdir(cwdOrErr);
+        if(!listing) return owner.replyErr(cid, reqId, lerr);
+
+        var recent = ..ditterm.store.recordRecent({
+            id = p.sessionId : "";
+            name = p.name : ("FTP: " ++ (p.host : ""));
+            type = "ftp";
+            target = (p.host : "") ++ ":" ++ tostring(tonumber(p.port) : 21);
+        });
+
+        owner.replyOk(cid, reqId, {
+            ftpId = ftpId;
+            cwd = listing.cwd;
+            homeDir = listing.homeDir;
+            items = listing.items;
+            recent = recent;
+        });
+    });
+
+    gw.registerHandler("ftp.close", function(cid, reqId, p) {
+        var f = owner.ftps[p.ftpId];
+        owner.ftps[p.ftpId] = null;
+        if(f) try { f.close(); } catch(e) {}
+        owner.replyOk(cid, reqId, { ok = true });
+    });
+
+    gw.registerHandler("ftp.list", function(cid, reqId, p) {
+        var f = owner.ftps[p.ftpId];
+        if(!f) return owner.replyErr(cid, reqId, "FTP 未连接");
+        var res, err = f.listdir(p.path);
+        if(!res) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, res);
+    });
+
+    gw.registerHandler("ftp.mkdir", function(cid, reqId, p) {
+        var f = owner.ftps[p.ftpId];
+        if(!f) return owner.replyErr(cid, reqId, "FTP 未连接");
+        var ok, err = f.mkdir(p.path);
+        if(!ok) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, { ok = true });
+    });
+
+    gw.registerHandler("ftp.rename", function(cid, reqId, p) {
+        var f = owner.ftps[p.ftpId];
+        if(!f) return owner.replyErr(cid, reqId, "FTP 未连接");
+        var ok, err = f.rename(p.oldPath, p.newPath);
+        if(!ok) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, { ok = true });
+    });
+
+    gw.registerHandler("ftp.delete", function(cid, reqId, p) {
+        var f = owner.ftps[p.ftpId];
+        if(!f) return owner.replyErr(cid, reqId, "FTP 未连接");
+        var ok, err = f.remove(p.path, !!p.isDir);
+        if(!ok) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, { ok = true });
+    });
+
+    gw.registerHandler("ftp.uploadB64", function(cid, reqId, p) {
+        var f = owner.ftps[p.ftpId];
+        if(!f) return owner.replyErr(cid, reqId, "FTP 未连接");
+        var ok, resOrErr = f.uploadB64(p.remotePath, p.b64);
+        if(!ok) return owner.replyErr(cid, reqId, resOrErr);
+        owner.replyOk(cid, reqId, { ok = true; bytes = resOrErr });
+    });
+
+    gw.registerHandler("ftp.downloadLocal", function(cid, reqId, p) {
+        var f = owner.ftps[p.ftpId];
+        if(!f) return owner.replyErr(cid, reqId, "FTP 未连接");
+        var dlDir = ..io.joinpath(..ditterm.store.getDataDir(), "downloads");
+        ..io.createDir(dlDir);
+        var baseName = p.fileName : ..string.match(p.remotePath : "download.bin", "([^/]+)$") : "download.bin";
+        baseName = ..string.replace(baseName, '[/\\\\:*?"<>|]', "_");
+        var localPath = (p.localPath && #p.localPath > 0) ? p.localPath : ..io.joinpath(dlDir, baseName);
+        var ok, err = f.downloadLocal(p.remotePath, localPath);
+        if(!ok) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, { ok = true; localPath = localPath });
+    });
+
+    // ---- 4. RDP Remote Desktop ----
+    gw.addCleanupHook(function() {
+        try { ..ditterm.rdp.cleanupAll(); } catch(e) {}
+    });
+
+    gw.registerHandler("rdp.launch", function(cid, reqId, p) {
+        var res, err = ..ditterm.rdp.launch(p);
+        if(!res) return owner.replyErr(cid, reqId, err);
+        owner.replyOk(cid, reqId, res);
+    });
+};

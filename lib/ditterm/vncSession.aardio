@@ -1,0 +1,619 @@
+// DIT DitTerm Protocol: VNC / RFB (RFC 6143) Client powered by hpsocket.tcpPullClient & crypt.des
+// Supports RFB 3.3 / 3.7 / 3.8, Security Type 1 (None) & Type 2 (VNC DES Auth),
+// Optional SOCKS5 Proxy, Raw / CopyRect / DesktopSize encodings, Pointer/Key/CutText & Non-Blocking AIO.
+
+import hpsocket.tcpPullClient;
+import hpsocket.socks5Client;
+import crypt.des;
+import base64;
+
+namespace ditterm;
+
+var _hp    = ..hpsocket;
+var _aio   = ..aio;
+var _pack  = ..string.pack;
+var _slice = ..string.slice;
+
+var VNC_MAX_DIM        = 8192;
+var VNC_MAX_NAME_LEN   = 65536;
+var VNC_MAX_RECT_BYTES = 64 * 1024 * 1024;
+var VNC_MAX_RX_BYTES   = 64 * 1024 * 1024;
+
+var u16be = function(s, off) {
+    return ((s[off] & 0xFF) << 8) | (s[off + 1] & 0xFF);
+};
+
+var u32be = function(s, off) {
+    return ((s[off] & 0xFF) * 16777216.0)
+         + ((s[off + 1] & 0xFF) * 65536.0)
+         + ((s[off + 2] & 0xFF) * 256.0)
+         + (s[off + 3] & 0xFF);
+};
+
+var i32be = function(s, off) {
+    var v = u32be(s, off);
+    if(v >= 2147483648.0) return v - 4294967296.0;
+    return v;
+};
+
+var packU16 = function(v) {
+    var n = tonumber(v) : 0;
+    if(n < 0) n = 0;
+    return _pack((n >> 8) & 0xFF, n & 0xFF);
+};
+
+var packU32 = function(v) {
+    var uv = tonumber(v) : 0;
+    if(uv < 0) uv = uv + 4294967296.0;
+    var b1 = ..math.floor(uv / 16777216.0) & 0xFF;
+    var b2 = ..math.floor(uv / 65536.0) & 0xFF;
+    var b3 = ..math.floor(uv / 256.0) & 0xFF;
+    var b4 = ..math.floor(uv) & 0xFF;
+    return _pack(b1, b2, b3, b4);
+};
+
+// Classic RFB requirement: reverse bit order of each byte in the 8-byte DES key
+var vncReverseByte = function(b) {
+    var r = 0;
+    for(i = 0; 7; 1) {
+        if((b & (1 << i)) != 0) r = r | (1 << (7 - i));
+    }
+    return r;
+};
+
+var vncEncryptChallenge = function(password, challenge16) {
+    var pw = tostring(password : "");
+    var k8 = ..raw.buffer(8, 0);
+    var n = ..math.min(#pw, 8);
+    for(i = 1; n; 1) {
+        k8[i] = vncReverseByte(pw[i] & 0xFF);
+    }
+    var d = ..crypt.des();
+    d.setKeyParamMode(2/*_CRYPT_MODE_ECB*/);
+    d.setKeyParamPadding(2/*_ZERO_PADDING*/);
+    d.setPassword(..tostring(k8));
+    var resp = d.encrypt(challenge16, false);
+    return (resp && #resp >= 16) ? ..string.slice(resp, 1, 16) : resp;
+};
+
+class vncSession {
+    ctor(opts) {
+        opts = opts : {};
+        this.host = ..string.trim(tostring(opts.host : ""));
+        this.port = (opts.port !== null && tonumber(opts.port) > 0) ? tonumber(opts.port) : 5900;
+        this.password = tostring(opts.password : "");
+        this.viewOnly = !!opts.viewOnly;
+        this.shared = (opts.shared === null) ? true : !!opts.shared;
+        this.proxy = (opts.proxy && #..string.trim(opts.proxy) > 0) ? ..string.trim(opts.proxy) : null;
+        this.timeout = tonumber(opts.timeout) : 10000;
+
+        this.cli = null;
+        this.connected = false;
+        this.ready = false;
+        this.closed = false;
+        this.lastErr = "";
+
+        this.width = 0;
+        this.height = 0;
+        this.desktopName = "";
+        this.rfbMinor = 8;
+
+        // Chunked FIFO receive buffer
+        this.rxChunks = {};
+        this.rxHeadOff = 0;
+        this.rxTotal = 0;
+
+        // Server -> client RFB message parser state machine
+        this.rxState = "MSG_HEADER";
+        this.rectsLeft = 0;
+        this.curRect = null;
+        this.skipLeft = 0;
+        this.nextStateAfterSkip = "MSG_HEADER";
+        this.cutTextLen = 0;
+
+        this.updateInFlight = false;
+        this.lastReqTick = 0;
+    };
+
+    _appendRx = function(s) {
+        if(!s || #s == 0) return;
+        if(this.rxTotal + #s > VNC_MAX_RX_BYTES) {
+            this.lastErr = "VNC 接收缓冲区超过安全上限 (64 MB)";
+            this.close();
+            return;
+        }
+        ..table.push(this.rxChunks, s);
+        this.rxTotal += #s;
+    };
+
+    _readBytes = function(n) {
+        if(n <= 0) return "";
+        if(this.rxTotal < n) return null;
+
+        var parts = {};
+        var need = n;
+        while(need > 0 && #this.rxChunks > 0) {
+            var head = this.rxChunks[1];
+            var avail = #head - this.rxHeadOff;
+            if(avail <= need) {
+                if(this.rxHeadOff == 0) {
+                    ..table.push(parts, head);
+                } else {
+                    ..table.push(parts, _slice(head, this.rxHeadOff + 1));
+                }
+                ..table.remove(this.rxChunks, 1);
+                this.rxHeadOff = 0;
+                need -= avail;
+            } else {
+                ..table.push(parts, _slice(head, this.rxHeadOff + 1, this.rxHeadOff + need));
+                this.rxHeadOff += need;
+                need = 0;
+            }
+        }
+        this.rxTotal -= n;
+        return (#parts == 1) ? parts[1] : ..string.join(parts, "");
+    };
+
+    _waitBytes = function(n, deadline) {
+        while(this.rxTotal < n && !this.closed && _hp.nowMs() < deadline) {
+            _aio.poll(10);
+        }
+        if(this.rxTotal < n) return null;
+        return this._readBytes(n);
+    };
+
+    _sendRaw = function(data) {
+        if(!this.cli || this.closed || !data || #data == 0) return false;
+        return this.cli.send(data);
+    };
+
+    connect = function() {
+        if(#this.host == 0) return false, "目标主机地址不能为空";
+        var me = this;
+        var connectDone = false;
+
+        var cli = ..hpsocket.tcpPullClient({ readChunk = 65536 });
+        this.cli = cli;
+
+        cli.onConnect = function() {
+            me.connected = true;
+            connectDone = true;
+            return _hp.HR_OK;
+        };
+        cli.onPullReceive = function() {
+            if(#cli.hpPullBuf > 0) {
+                var data = cli.fetchString(#cli.hpPullBuf);
+                if(data && #data > 0) me._appendRx(data);
+            }
+            return _hp.HR_OK;
+        };
+        cli.onClose = function(c) {
+            me.closed = true;
+            me.connected = false;
+            connectDone = true;
+            if(#me.lastErr == 0) {
+                var ec, desc = c.lasterr();
+                me.lastErr = desc : ("VNC socket closed " ++ tostring(ec));
+            }
+            return _hp.HR_OK;
+        };
+
+        if(this.proxy) {
+            var s5 = ..hpsocket.socks5Client(this.proxy);
+            s5.timeout = this.timeout;
+            var sok, serr = s5.connect(this.host, this.port);
+            if(!sok) {
+                this.lastErr = "SOCKS5 代理连接失败: " ++ tostring(serr);
+                return false, this.lastErr;
+            }
+            var rawConn, preBuf = s5.takeAioConn();
+            if(!cli.attachConn(rawConn, preBuf, this.host, this.port)) {
+                this.lastErr = "SOCKS5 隧道挂载失败";
+                return false, this.lastErr;
+            }
+            this.connected = true;
+            connectDone = true;
+        } else {
+            if(!cli.start(this.host, this.port, true)) {
+                return false, "VNC TCP 连接启动失败 (" ++ this.host ++ ":" ++ tostring(this.port) ++ ")";
+            }
+        }
+
+        var deadline = _hp.nowMs() + this.timeout;
+        while(!connectDone && _hp.nowMs() < deadline) {
+            _aio.poll(10);
+        }
+        if(!this.connected) {
+            this.close();
+            var emsg = tostring(this.lastErr : "");
+            if(#emsg == 0) emsg = "连接超时或被拒绝 (" ++ this.host ++ ":" ++ tostring(this.port) ++ ")";
+            return false, emsg;
+        }
+
+        // 1. RFB ProtocolVersion (12 bytes: "RFB XXX.YYY\n")
+        var ver = this._waitBytes(12, deadline);
+        if(!ver || !..string.startWith(ver, "RFB ")) {
+            this.close();
+            return false, "无效的 VNC/RFB 协议握手响应";
+        }
+        var sMinor = tonumber(..string.slice(ver, 9, 11)) : 8;
+        if(sMinor >= 8) this.rfbMinor = 8;
+        elseif(sMinor == 7) this.rfbMinor = 7;
+        else this.rfbMinor = 3;
+
+        this._sendRaw(..string.format('RFB 003.%03d\n', this.rfbMinor));
+
+        // 2. Security Handshake
+        var secType = 0;
+        if(this.rfbMinor >= 7) {
+            var cntBuf = this._waitBytes(1, deadline);
+            if(!cntBuf) { this.close(); return false, "VNC 安全类型握手超时"; }
+            var cnt = cntBuf[1] & 0xFF;
+            if(cnt == 0) {
+                var rLenBuf = this._waitBytes(4, deadline);
+                var rLen = rLenBuf ? u32be(rLenBuf, 1) : 0;
+                var reason = (rLen > 0 && rLen < 4096) ? this._waitBytes(rLen, deadline) : "";
+                this.close();
+                return false, "VNC 拒绝连接: " ++ tostring(reason : "Handshake failed");
+            }
+            var typesBuf = this._waitBytes(cnt, deadline);
+            if(!typesBuf) { this.close(); return false, "读取 VNC 安全列表失败"; }
+            var hasNone = false;
+            var hasVncAuth = false;
+            for(i = 1; #typesBuf; 1) {
+                var t = typesBuf[i] & 0xFF;
+                if(t == 1) hasNone = true;
+                elseif(t == 2) hasVncAuth = true;
+            }
+            if(hasVncAuth && (#this.password > 0 || !hasNone)) secType = 2;
+            elseif(hasNone) secType = 1;
+            else {
+                this.close();
+                return false, "不支持的 VNC 认证方式 (需要 None 或 VNC Auth; 若启用 VeNCrypt/TLS 请经由 SSH 隧道连接)";
+            }
+            this._sendRaw(_pack(secType));
+        } else {
+            // RFB 3.3
+            var stBuf = this._waitBytes(4, deadline);
+            if(!stBuf) { this.close(); return false, "RFB 3.3 安全握手超时"; }
+            secType = u32be(stBuf, 1);
+            if(secType == 0) {
+                var rLenBuf = this._waitBytes(4, deadline);
+                var rLen = rLenBuf ? u32be(rLenBuf, 1) : 0;
+                var reason = (rLen > 0 && rLen < 4096) ? this._waitBytes(rLen, deadline) : "";
+                this.close();
+                return false, "VNC 拒绝连接: " ++ tostring(reason : "Connection failed");
+            }
+            if(secType != 1 && secType != 2) {
+                this.close();
+                return false, "不支持的 RFB 3.3 安全类型: " ++ tostring(secType);
+            }
+        }
+
+        // 3. VNC Auth Challenge/Response (Security Type 2)
+        if(secType == 2) {
+            var ch = this._waitBytes(16, deadline);
+            if(!ch) { this.close(); return false, "读取 VNC 认证挑战失败"; }
+            var resp = vncEncryptChallenge(this.password, ch);
+            this._sendRaw(resp);
+        }
+
+        // 4. SecurityResult (RFB 3.8 always; RFB 3.3/3.7 only when secType == 2)
+        if(this.rfbMinor >= 8 || secType == 2) {
+            var srBuf = this._waitBytes(4, deadline);
+            if(!srBuf) { this.close(); return false, "读取 VNC 认证结果失败"; }
+            var sr = u32be(srBuf, 1);
+            if(sr != 0) {
+                var reason = "认证失败 (密码错误或被拒绝)";
+                if(this.rfbMinor >= 8) {
+                    var rLenBuf = this._waitBytes(4, deadline);
+                    var rLen = rLenBuf ? u32be(rLenBuf, 1) : 0;
+                    if(rLen > 0 && rLen < 4096) {
+                        var rTxt = this._waitBytes(rLen, deadline);
+                        if(rTxt) reason = rTxt;
+                    }
+                }
+                this.close();
+                return false, "VNC 认证失败: " ++ tostring(reason);
+            }
+        }
+
+        // 5. ClientInit & ServerInit
+        this._sendRaw(_pack(this.shared ? 1 : 0));
+        var si = this._waitBytes(24, deadline);
+        if(!si) { this.close(); return false, "读取 VNC ServerInit 失败"; }
+        this.width = u16be(si, 1);
+        this.height = u16be(si, 3);
+        if(this.width < 1 || this.width > VNC_MAX_DIM || this.height < 1 || this.height > VNC_MAX_DIM) {
+            this.close();
+            return false, "非法的 VNC 桌面分辨率: " ++ tostring(this.width) ++ "x" ++ tostring(this.height);
+        }
+        var nameLen = u32be(si, 21);
+        if(nameLen > VNC_MAX_NAME_LEN) {
+            this.close();
+            return false, "VNC 桌面名称长度超限 (" ++ tostring(nameLen) ++ ")";
+        }
+        if(nameLen > 0 && nameLen <= 4096) {
+            var nm = this._waitBytes(nameLen, deadline);
+            this.desktopName = nm : "VNC Desktop";
+        } elseif(nameLen > 4096) {
+            this._waitBytes(nameLen, deadline);
+            this.desktopName = "VNC Desktop";
+        } else {
+            this.desktopName = this.host;
+        }
+
+        // 6. SetPixelFormat: 32bpp little-endian true-color RGBX (R@0, G@8, B@16) matching Canvas ImageData
+        var pfPkt = _pack(
+            0, 0, 0, 0,         // msgType=0 + 3 pad bytes
+            32, 24, 0, 1,       // bpp=32, depth=24, bigEndian=0, trueColor=1
+            0, 255,             // red-max=255
+            0, 255,             // green-max=255
+            0, 255,             // blue-max=255
+            0, 8, 16,           // R shift=0, G shift=8, B shift=16
+            0, 0, 0             // 3 pad bytes
+        );
+        this._sendRaw(pfPkt);
+
+        // 7. SetEncodings: Raw(0), CopyRect(1), DesktopSize(-223)
+        var encPkt = _pack(2, 0) ++ packU16(3) ++ packU32(0) ++ packU32(1) ++ packU32(-223);
+        this._sendRaw(encPkt);
+
+        this.ready = true;
+        this.requestUpdate(false, 0, 0, this.width, this.height);
+        return true;
+    };
+
+    requestUpdate = function(incremental, x, y, w, h) {
+        if(!this.ready || this.closed || !this.cli) return false;
+        var ux = tonumber(x) : 0;
+        var uy = tonumber(y) : 0;
+        var uw = tonumber(w) : this.width;
+        var uh = tonumber(h) : this.height;
+        if(uw <= 0 || uh <= 0) return false;
+        var pkt = _pack(3, incremental ? 1 : 0) ++ packU16(ux) ++ packU16(uy) ++ packU16(uw) ++ packU16(uh);
+        this.updateInFlight = true;
+        this.lastReqTick = ..time.tick();
+        return this._sendRaw(pkt);
+    };
+
+    sendPointerEvent = function(mask, x, y) {
+        if(this.viewOnly || !this.ready || this.closed) return false;
+        var px = ..math.max(0, ..math.min(this.width - 1, tonumber(x) : 0));
+        var py = ..math.max(0, ..math.min(this.height - 1, tonumber(y) : 0));
+        return this._sendRaw(_pack(5, (tonumber(mask) : 0) & 0xFF) ++ packU16(px) ++ packU16(py));
+    };
+
+    sendKeyEvent = function(down, keysym) {
+        if(this.viewOnly || !this.ready || this.closed) return false;
+        return this._sendRaw(_pack(4, down ? 1 : 0, 0, 0) ++ packU32(tonumber(keysym) : 0));
+    };
+
+    sendCutText = function(text) {
+        if(this.viewOnly || !this.ready || this.closed) return false;
+        var s = tostring(text : "");
+        return this._sendRaw(_pack(6, 0, 0, 0) ++ packU32(#s) ++ s);
+    };
+
+    _pushRawBands = function(events, x, y, w, h, pixels) {
+        var rowBytes = w * 4;
+        if(rowBytes <= 0 || #pixels == 0) return;
+        if(#pixels <= 131072) {
+            ..table.push(events, {
+                kind = "raw";
+                x = x;
+                y = y;
+                w = w;
+                h = h;
+                b64 = ..base64.encode(pixels, 0);
+            });
+            return;
+        }
+        var bandRows = ..math.max(1, ..math.floor(131072 / rowBytes));
+        var row = 0;
+        while(row < h) {
+            var rowsHere = ..math.min(bandRows, h - row);
+            var startByte = (row * rowBytes) + 1;
+            var endByte = (row + rowsHere) * rowBytes;
+            var slice = _slice(pixels, startByte, endByte);
+            ..table.push(events, {
+                kind = "raw";
+                x = x;
+                y = y + row;
+                w = w;
+                h = rowsHere;
+                b64 = ..base64.encode(slice, 0);
+            });
+            row += rowsHere;
+        }
+    };
+
+    // Non-blocking drain of RFB server events for gateway.tick()
+    pollEvents = function(nowTick) {
+        var events = {};
+        if(!this.ready) return events, this.closed;
+
+        var steps = 0;
+        while(steps < 64 && !this.closed) {
+            steps += 1;
+
+            if(this.rxState == "SKIP") {
+                if(this.skipLeft <= 0) {
+                    this.rxState = this.nextStateAfterSkip;
+                    continue;
+                }
+                var take = ..math.min(this.skipLeft, this.rxTotal);
+                if(take <= 0) break;
+                this._readBytes(take);
+                this.skipLeft -= take;
+                if(this.skipLeft <= 0) {
+                    this.rxState = this.nextStateAfterSkip;
+                }
+                continue;
+            }
+
+            if(this.rxState == "MSG_HEADER") {
+                if(this.rxTotal < 1) break;
+                var msgType = this.rxChunks[1][this.rxHeadOff + 1] & 0xFF;
+
+                if(msgType == 0) {
+                    // FramebufferUpdate: 4 bytes
+                    if(this.rxTotal < 4) break;
+                    var hdr = this._readBytes(4);
+                    this.rectsLeft = u16be(hdr, 3);
+                    this.rxState = "RECT_HEADER";
+                } elseif(msgType == 1) {
+                    // SetColourMapEntries: 6 bytes + nColors * 6
+                    if(this.rxTotal < 6) break;
+                    var hdr = this._readBytes(6);
+                    var nColors = u16be(hdr, 5);
+                    this.skipLeft = nColors * 6;
+                    this.nextStateAfterSkip = "MSG_HEADER";
+                    this.rxState = "SKIP";
+                } elseif(msgType == 2) {
+                    // Bell: 1 byte
+                    this._readBytes(1);
+                    ..table.push(events, { kind = "bell" });
+                } elseif(msgType == 3) {
+                    // ServerCutText: 8 bytes + length
+                    if(this.rxTotal < 8) break;
+                    var hdr = this._readBytes(8);
+                    this.cutTextLen = u32be(hdr, 5);
+                    this.rxState = "CUT_TEXT";
+                } else {
+                    this.lastErr = "未知的 RFB 服务器消息类型: " ++ tostring(msgType);
+                    this.close();
+                    break;
+                }
+                continue;
+            }
+
+            if(this.rxState == "CUT_TEXT") {
+                if(this.cutTextLen > 65536) {
+                    this.skipLeft = this.cutTextLen;
+                    this.nextStateAfterSkip = "MSG_HEADER";
+                    this.rxState = "SKIP";
+                    continue;
+                }
+                if(this.rxTotal < this.cutTextLen) break;
+                var txt = this._readBytes(this.cutTextLen);
+                ..table.push(events, { kind = "clipboard"; text = txt : "" });
+                this.rxState = "MSG_HEADER";
+                continue;
+            }
+
+            if(this.rxState == "RECT_HEADER") {
+                if(this.rectsLeft <= 0) {
+                    this.updateInFlight = false;
+                    ..table.push(events, { kind = "frameEnd" });
+                    this.rxState = "MSG_HEADER";
+                    continue;
+                }
+                if(this.rxTotal < 12) break;
+                var rh = this._readBytes(12);
+                var rx = u16be(rh, 1);
+                var ry = u16be(rh, 3);
+                var rw = u16be(rh, 5);
+                var rhH = u16be(rh, 7);
+                var enc = i32be(rh, 9);
+
+                if(enc == -223) {
+                    if(rw < 1 || rw > VNC_MAX_DIM || rhH < 1 || rhH > VNC_MAX_DIM) {
+                        this.lastErr = "非法的 VNC DesktopSize 分辨率: " ++ tostring(rw) ++ "x" ++ tostring(rhH);
+                        this.close();
+                        break;
+                    }
+                    this.width = rw;
+                    this.height = rhH;
+                    this.rectsLeft -= 1;
+                    ..table.push(events, { kind = "resize"; width = rw; height = rhH });
+                } elseif(enc == 1) {
+                    if(rx + rw > this.width || ry + rhH > this.height) {
+                        this.lastErr = "VNC CopyRect 矩形越界";
+                        this.close();
+                        break;
+                    }
+                    this.curRect = { x = rx; y = ry; w = rw; h = rhH };
+                    this.rxState = "RECT_COPY";
+                } elseif(enc == 0) {
+                    if(rx + rw > this.width || ry + rhH > this.height) {
+                        this.lastErr = "VNC Raw 矩形越界";
+                        this.close();
+                        break;
+                    }
+                    var needBytes = rw * rhH * 4;
+                    if(needBytes > VNC_MAX_RECT_BYTES) {
+                        this.lastErr = "VNC Raw 帧体积超过安全上限";
+                        this.close();
+                        break;
+                    }
+                    if(needBytes == 0) {
+                        this.rectsLeft -= 1;
+                    } else {
+                        this.curRect = { x = rx; y = ry; w = rw; h = rhH; needBytes = needBytes };
+                        this.rxState = "RECT_RAW";
+                    }
+                } else {
+                    this.lastErr = "不支持的 RFB 像素编码: " ++ tostring(enc);
+                    this.close();
+                    break;
+                }
+                continue;
+            }
+
+            if(this.rxState == "RECT_COPY") {
+                if(this.rxTotal < 4) break;
+                var cr = this._readBytes(4);
+                var sx = u16be(cr, 1);
+                var sy = u16be(cr, 3);
+                var r = this.curRect;
+                this.rectsLeft -= 1;
+                this.rxState = "RECT_HEADER";
+                ..table.push(events, {
+                    kind = "copyRect";
+                    x = r.x;
+                    y = r.y;
+                    w = r.w;
+                    h = r.h;
+                    srcX = sx;
+                    srcY = sy;
+                });
+                continue;
+            }
+
+            if(this.rxState == "RECT_RAW") {
+                var r = this.curRect;
+                if(this.rxTotal < r.needBytes) break;
+                var pixels = this._readBytes(r.needBytes);
+                this.rectsLeft -= 1;
+                this.rxState = "RECT_HEADER";
+                this._pushRawBands(events, r.x, r.y, r.w, r.h, pixels);
+                continue;
+            }
+
+            break;
+        }
+
+        // Automatically request next incremental framebuffer update at ~50Hz max when idle
+        if(!this.closed && this.ready && !this.updateInFlight && this.width > 0 && this.height > 0) {
+            var t = nowTick : ..time.tick();
+            if((t - this.lastReqTick) >= 20) {
+                this.requestUpdate(true, 0, 0, this.width, this.height);
+            }
+        }
+
+        return events, this.closed;
+    };
+
+    close = function() {
+        if(this.closed && !this.cli) return;
+        this.closed = true;
+        this.connected = false;
+        this.ready = false;
+        var c = this.cli;
+        this.cli = null;
+        if(c) {
+            try { c.stop(); } catch(e) {}
+        }
+    };
+}

@@ -1,0 +1,127 @@
+// DIT DitTerm Asset Generator: Renders multi-resolution (16..256px) crisp DitTerm application icon (.ico) using pure gdip.
+
+import gdip.bitmap;
+import gdip.graphics;
+import gdip.path;
+import gdip.solidBrush;
+import gdip.lineBrush;
+import gdip.pen;
+import gdip.icoBuilder;
+
+var makeFrame = function(sz) {
+    var bmp = ..gdip.bitmap(sz, sz);
+    var g = bmp.getGraphics();
+    g.smoothingMode = 4; // AntiAlias
+    g.pixelOffsetMode = 4; // Half
+    g.clear(0x00000000);
+
+    var s = sz * 1.0;
+    var pad = s * 0.06;
+    var w = s - (pad * 2);
+    var h = s - (pad * 2);
+    var radius = s * 0.21;
+
+    // 1. Deep slate-blue gradient rounded square shell
+    var cardPath = ..gdip.path();
+    cardPath.addRoundRect(pad, pad, w, h, radius);
+    var bgBrush = ..gdip.lineBrush(
+        ::POINTF(pad, pad),
+        ::POINTF(pad + w, pad + h),
+        0xFF0F223D,
+        0xFF091322
+    );
+    g.fillPath(bgBrush, cardPath);
+
+    // 2. Clip inner layers strictly inside rounded shell, then draw top titlebar + border on top
+    if(sz >= 32) {
+        g.setClipPath(cardPath, 0);
+        var hdrH = h * 0.24;
+        var hdrPath = ..gdip.path();
+        hdrPath.addRect(pad, pad, w, hdrH);
+        var hdrBrush = ..gdip.solidBrush(0xFF163256);
+        g.fillPath(hdrBrush, hdrPath);
+
+        var dotR = s * 0.032;
+        var dotY = pad + (hdrH * 0.50);
+        var dotStart = pad + (s * 0.14);
+        var dotStep = s * 0.105;
+        var dotColors = { 0xFFFF5F56; 0xFFFFBD2E; 0xFF27C93F };
+        for(i = 1; 3; 1) {
+            var dp = ..gdip.path();
+            dp.addCircle(dotStart + ((i - 1) * dotStep), dotY, dotR);
+            var db = ..gdip.solidBrush(dotColors[i]);
+            g.fillPath(db, dp);
+            db.delete();
+            dp.delete();
+        }
+        hdrBrush.delete();
+        hdrPath.delete();
+        g.resetClip();
+    }
+
+    // Subtle crisp border glow drawn on top of both card & titlebar
+    var borderPen = ..gdip.pen(0xFF2882D6, ..math.max(1.0, s * 0.036));
+    g.drawPath(borderPen, cardPath);
+
+    // 3. Signature bright cyan `>` chevron prompt
+    var chevPen = ..gdip.pen(0xFF38BDF8, ..math.max(1.8, s * 0.095));
+    chevPen.startCap = 2; // Round
+    chevPen.endCap   = 2; // Round
+    chevPen.lineJoin = 2; // Round
+
+    var cyBase = (sz >= 32) ? (s * 0.62) : (s * 0.52);
+    var x1 = s * 0.24;
+    var xTip = s * 0.48;
+    var dy = s * 0.15;
+
+    var chevPath = ..gdip.path();
+    chevPath.startFigure();
+    chevPath.addLine(x1, cyBase - dy, xTip, cyBase);
+    chevPath.addLine(xTip, cyBase, x1, cyBase + dy);
+    g.drawPath(chevPen, chevPath);
+
+    // 4. Emerald-mint `_` cursor bar
+    var curPen = ..gdip.pen(0xFF34D399, ..math.max(1.8, s * 0.095));
+    curPen.startCap = 2;
+    curPen.endCap   = 2;
+    var uy = cyBase + dy + (s * 0.01);
+    g.drawLine(curPen, s * 0.54, uy, s * 0.76, uy);
+
+    // Cleanup GDI+ resources deterministically before packing ICO
+    curPen.delete();
+    chevPath.delete();
+    chevPen.delete();
+    borderPen.delete();
+    bgBrush.delete();
+    cardPath.delete();
+    g.delete();
+    return bmp;
+};
+
+var rootDir = ..io.fullpath(".");
+var assetsDir = ..io.joinpath(rootDir, "assets");
+var buildDir = ..io.joinpath(rootDir, "build");
+..io.createDir(assetsDir);
+..io.createDir(buildDir);
+
+var sizes = { 16; 24; 32; 48; 64; 128; 256 };
+var builder = ..gdip.icoBuilder();
+var previewBmp = null;
+
+for(i = 1; #sizes; 1) {
+    var bmp = makeFrame(sizes[i]);
+    builder.push(bmp);
+    if(sizes[i] == 256) previewBmp = bmp;
+}
+
+var icoBuf = builder.build();
+var icoPath = ..io.joinpath(assetsDir, "ditterm.ico");
+..string.save(icoPath, tostring(icoBuf));
+
+if(previewBmp) {
+    var pngData = previewBmp.saveToBuffer("*.png");
+    ..string.save(..io.joinpath(buildDir, "ditterm-icon-preview.png"), pngData);
+}
+builder.clear(true);
+
+..io.print("ICON_GENERATED path=" ++ icoPath ++ " bytes=" ++ tostring(icoBuf.size()));

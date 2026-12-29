@@ -1,0 +1,36 @@
+// DIT Compiler Helper: Compiles test\*.aardio tool sources into tools\*.aau bytecode files.
+import fsys;
+
+var rootDir = ..io.fullpath(".");
+var srcDir = ..io.joinpath(rootDir, "test");
+var dstDir = ..io.joinpath(rootDir, "tools");
+..io.createDir(dstDir);
+
+var names = { "build_dist"; "gen_icon"; "vfs_boot" };
+for(i = 1; #names; 1) {
+    var name = names[i];
+    var srcPath = ..io.joinpath(srcDir, name ++ ".aardio");
+    var dstPath = ..io.joinpath(dstDir, name ++ ".aau");
+    var code = ..string.load(srcPath);
+    if(!code) {
+        ..io.print("ERROR: failed to read " ++ srcPath);
+        return 1;
+    }
+    var fn, err = ..loadcode(code, "@tools/" ++ name ++ ".aau");
+    if(!fn) {
+        ..io.print("ERROR: failed to compile " ++ srcPath ++ ": " ++ tostring(err));
+        return 1;
+    }
+    var bc = ..dumpcode(fn);
+    if(!bc || #bc < 8) {
+        ..io.print("ERROR: dumpcode produced empty bytecode for " ++ srcPath);
+        return 1;
+    }
+    if(!..string.save(dstPath, bc)) {
+        ..io.print("ERROR: failed to write " ++ dstPath);
+        return 1;
+    }
+    ..io.print(..string.format("[compile_tools] %s -> %s (%d bytes, magic=%s)",
+        srcPath, dstPath, #bc, ..string.slice(bc, 1, 5)));
+}
+return 0;

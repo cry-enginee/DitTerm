@@ -1,0 +1,553 @@
+// DIT DitTerm SSH Tunnel Engine: Local (-L), Remote (-R), and Dynamic SOCKS5 (-D) Port Forwarding
+// Powered by hpsocket.tcpServer + ssh.client with true non-blocking multi-channel multiplexing.
+
+import hpsocket.tcpServer;
+import hpsocket.socks5;
+import ssh;
+import ssh.wire;
+import ssh.knownHosts;
+import ditterm.store;
+import ditterm.sshSession;
+
+namespace ditterm;
+
+var _hp   = ..hpsocket;
+var _aio  = ..aio;
+var _s5   = ..hpsocket.socks5;
+var _wire = ..ssh.wire;
+var _pack = ..string.pack;
+var _slice = ..string.slice;
+
+var MSG_GLOBAL_REQUEST       = 80;
+var MSG_REQUEST_SUCCESS      = 81;
+var MSG_REQUEST_FAILURE      = 82;
+var MSG_CHANNEL_OPEN         = 90;
+var MSG_CHANNEL_OPEN_CONFIRM = 91;
+var MSG_CHANNEL_OPEN_FAILURE = 92;
+var MSG_CHANNEL_WINDOW_ADJ   = 93;
+var MSG_CHANNEL_DATA         = 94;
+var MSG_CHANNEL_EXT_DATA     = 95;
+var MSG_CHANNEL_EOF          = 96;
+var MSG_CHANNEL_CLOSE        = 97;
+
+var INIT_WINDOW = 2097152;
+var MAX_PACKET  = 32768;
+
+class sshTunnel {
+    ctor(cfg) {
+        this.cfg = ..ditterm.sshSession.resolveAuthOptions(cfg : {});
+        this.id = this.cfg.id : ..ditterm.store.newId("tun");
+        this.name = this.cfg.name : "SSH Tunnel";
+        this.mode = ..string.lower(tostring(this.cfg.mode : "local")); // "local" | "remote" | "dynamic"
+        this.bindHost = ..string.trim(tostring(this.cfg.bindHost : "127.0.0.1"));
+        if(#this.bindHost == 0) this.bindHost = "127.0.0.1";
+        this.bindPort = tonumber(this.cfg.bindPort) : 0;
+        this.targetHost = ..string.trim(tostring(this.cfg.targetHost : "127.0.0.1"));
+        this.targetPort = tonumber(this.cfg.targetPort) : 80;
+
+        this.sshClient = null;
+        this.tcpSrv = null;
+        this.running = false;
+        this.lastErr = "";
+        this.hostKeyPending = null;
+
+        this.nextChanId = 1;
+        this.channels = {};     // localId -> channel state
+        this.connToChan = {};   // tcpSrv cid -> localId (for -L / -D)
+        this.remoteMap = {};    // aioConn -> localId (for -R)
+        this.socksState = {};   // tcpSrv cid -> { stage, buf }
+
+        this.activeConns = 0;
+        this.totalConns = 0;
+        this.bytesIn = 0;       // local -> remote
+        this.bytesOut = 0;      // remote -> local
+        this.startedAt = 0;
+    };
+
+    getStatus = function() {
+        return {
+            id = this.id;
+            name = this.name;
+            mode = this.mode;
+            sshHost = this.cfg.host : "";
+            sshPort = tonumber(this.cfg.port) : 22;
+            sshUser = this.cfg.user : "root";
+            bindHost = this.bindHost;
+            bindPort = this.bindPort;
+            targetHost = this.targetHost;
+            targetPort = this.targetPort;
+            running = this.running;
+            lastErr = this.lastErr;
+            activeConns = this.activeConns;
+            totalConns = this.totalConns;
+            bytesIn = this.bytesIn;
+            bytesOut = this.bytesOut;
+            startedAt = this.startedAt;
+        };
+    };
+
+    _openDirectChannel = function(dstHost, dstPort, srcHost, srcPort, onOpened, onClosed) {
+        var tr = this.sshClient ? this.sshClient.tr : null;
+        if(!tr || tr.closed) return null;
+        var lid = this.nextChanId;
+        this.nextChanId += 1;
+
+        var ch = {
+            localId = lid;
+            remoteId = null;
+            localWindow = INIT_WINDOW;
+            remoteWindow = 0;
+            remoteMaxPkt = MAX_PACKET;
+            opened = false;
+            closed = false;
+            pendingTx = {};
+            onOpened = onOpened;
+            onData = null;
+            onClosed = onClosed;
+        };
+        this.channels[lid] = ch;
+
+        var extra = _wire.Writer()
+            .str(dstHost)
+            .u32(tonumber(dstPort) : 80)
+            .str(srcHost : "127.0.0.1")
+            .u32(tonumber(srcPort) : 0)
+            .build();
+        var pkt = _wire.Writer()
+            .byte(MSG_CHANNEL_OPEN)
+            .str("direct-tcpip")
+            .u32(lid)
+            .u32(INIT_WINDOW)
+            .u32(MAX_PACKET)
+            .raw(extra)
+            .build();
+        tr.sendPacket(pkt);
+        return ch;
+    };
+
+    _flushChannelTx = function(ch) {
+        if(!ch || !ch.opened || ch.closed || ch.remoteId === null) return;
+        var tr = this.sshClient ? this.sshClient.tr : null;
+        if(!tr || tr.closed) return;
+
+        while(#ch.pendingTx > 0 && ch.remoteWindow > 0) {
+            var seg = ch.pendingTx[1];
+            if(#seg == 0) {
+                ..table.remove(ch.pendingTx, 1);
+                continue;
+            }
+            var maxSend = ch.remoteMaxPkt;
+            if(ch.remoteWindow < maxSend) maxSend = ch.remoteWindow;
+            var sendChunk;
+            if(#seg <= maxSend) {
+                sendChunk = seg;
+                ..table.remove(ch.pendingTx, 1);
+            } else {
+                sendChunk = _slice(seg, 1, maxSend);
+                ch.pendingTx[1] = _slice(seg, maxSend + 1);
+            }
+            tr.sendPacket(_wire.Writer().byte(MSG_CHANNEL_DATA).u32(ch.remoteId).str(sendChunk).build());
+            ch.remoteWindow -= #sendChunk;
+            this.bytesIn += #sendChunk;
+        }
+    };
+
+    _sendChannelData = function(lid, data) {
+        var ch = this.channels[lid];
+        if(!ch || ch.closed || !data || #data == 0) return false;
+        ..table.push(ch.pendingTx, data);
+        this._flushChannelTx(ch);
+        return true;
+    };
+
+    _closeChannel = function(lid, notifyPeer) {
+        var ch = this.channels[lid];
+        if(!ch) return;
+        this.channels[lid] = null;
+        if(ch.closed) return;
+        ch.closed = true;
+
+        if(notifyPeer && ch.remoteId !== null && this.sshClient && this.sshClient.tr && !this.sshClient.tr.closed) {
+            try {
+                this.sshClient.tr.sendPacket(_wire.Writer().byte(MSG_CHANNEL_CLOSE).u32(ch.remoteId).build());
+            } catch(e) {}
+        }
+        if(ch.cid && this.tcpSrv) {
+            this.connToChan[ch.cid] = null;
+            this.socksState[ch.cid] = null;
+            this.tcpSrv.disconnect(ch.cid);
+        }
+        if(ch.aioConn) {
+            try { ch.aioConn.close(); } catch(e) {}
+            ch.aioConn = null;
+        }
+        if(ch.activeCounted) {
+            ch.activeCounted = false;
+            if(this.activeConns > 0) this.activeConns -= 1;
+        }
+    };
+
+    _handleSocks5Data = function(cid, chunk) {
+        var st = this.socksState[cid];
+        if(!st) return;
+        st.buf = st.buf ++ chunk;
+
+        if(st.stage == 0) {
+            // Greeting: VER || NMETHODS || METHODS...
+            if(#st.buf < 2) return;
+            if(st.buf[1] != 0x05) {
+                this.tcpSrv.disconnect(cid);
+                return;
+            }
+            var nmethods = st.buf[2];
+            if(#st.buf < 2 + nmethods) return;
+            st.buf = (#st.buf > 2 + nmethods) ? _slice(st.buf, 3 + nmethods) : "";
+            // Accept NO AUTH (0x00)
+            this.tcpSrv.send(cid, '\x05\x00');
+            st.stage = 1;
+        }
+
+        if(st.stage == 1) {
+            // Request: VER || CMD || RSV || ATYP || DST.ADDR || DST.PORT
+            if(#st.buf < 4) return;
+            var cmd = st.buf[2];
+            var atyp = st.buf[4];
+            var need = 0;
+            if(atyp == 1) need = 4 + 4 + 2;
+            elseif(atyp == 3) {
+                if(#st.buf < 5) return;
+                need = 4 + 1 + st.buf[5] + 2;
+            } elseif(atyp == 4) need = 4 + 16 + 2;
+            else {
+                this.tcpSrv.send(cid, '\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00');
+                this.tcpSrv.disconnect(cid);
+                return;
+            }
+            if(#st.buf < need) return;
+            var addrRaw = _slice(st.buf, 4, need);
+            var early = (#st.buf > need) ? _slice(st.buf, need + 1) : "";
+            st.buf = "";
+
+            if(cmd != 1/*CONNECT*/) {
+                this.tcpSrv.send(cid, '\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00');
+                this.tcpSrv.disconnect(cid);
+                return;
+            }
+            var dstHost, dstPort = _s5.decodeAddr(addrRaw, 1);
+            if(!dstHost || !dstPort) {
+                this.tcpSrv.send(cid, '\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00');
+                this.tcpSrv.disconnect(cid);
+                return;
+            }
+
+            st.stage = 2; // Waiting for SSH channel open
+            var tun = this;
+            var ch = this._openDirectChannel(dstHost, dstPort, "127.0.0.1", 0);
+            if(!ch) {
+                this.tcpSrv.send(cid, '\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00');
+                this.tcpSrv.disconnect(cid);
+                return;
+            }
+            ch.cid = cid;
+            ch.activeCounted = true;
+            this.activeConns += 1;
+            this.totalConns += 1;
+            this.connToChan[cid] = ch.localId;
+            if(#early > 0) ..table.push(ch.pendingTx, early);
+            ch.onOpened = function(okOpen) {
+                if(!okOpen) {
+                    tun.tcpSrv.send(cid, '\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00');
+                    tun._closeChannel(ch.localId, false);
+                    return;
+                }
+                st.stage = 3;
+                tun.tcpSrv.send(cid, '\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00');
+            };
+        } elseif(st.stage == 3) {
+            var lid = this.connToChan[cid];
+            if(lid && #st.buf > 0) {
+                var d = st.buf;
+                st.buf = "";
+                this._sendChannelData(lid, d);
+            }
+        }
+    };
+
+    _startLocalServer = function() {
+        var tun = this;
+        var srv = ..hpsocket.tcpServer({ readChunk = 16384 });
+        this.tcpSrv = srv;
+
+        srv.onAccept = function(s, cid, rip, rport) {
+            if(!tun.running) return _hp.HR_ERROR;
+            if(tun.mode == "dynamic") {
+                tun.socksState[cid] = { stage = 0; buf = "" };
+                return _hp.HR_OK;
+            }
+            // Local Forward (-L): immediately open SSH direct-tcpip channel
+            var ch = tun._openDirectChannel(tun.targetHost, tun.targetPort, rip : "127.0.0.1", rport : 0);
+            if(!ch) return _hp.HR_ERROR;
+            ch.cid = cid;
+            ch.activeCounted = true;
+            tun.activeConns += 1;
+            tun.totalConns += 1;
+            tun.connToChan[cid] = ch.localId;
+            ch.onOpened = function(okOpen) {
+                if(!okOpen) tun._closeChannel(ch.localId, false);
+            };
+            return _hp.HR_OK;
+        };
+
+        srv.onReceive = function(s, cid, data, len) {
+            if(tun.mode == "dynamic") {
+                tun._handleSocks5Data(cid, data);
+                return _hp.HR_OK;
+            }
+            var lid = tun.connToChan[cid];
+            if(lid) tun._sendChannelData(lid, data);
+            return _hp.HR_OK;
+        };
+
+        srv.onClose = function(s, cid) {
+            tun.socksState[cid] = null;
+            var lid = tun.connToChan[cid];
+            if(lid) {
+                tun.connToChan[cid] = null;
+                tun._closeChannel(lid, true);
+            }
+            return _hp.HR_OK;
+        };
+
+        if(!srv.start(this.bindHost, this.bindPort, 128)) {
+            var ec, desc = srv.lasterr();
+            return false, "本地端口监听失败 (" ++ this.bindHost ++ ":" ++ tostring(this.bindPort) ++ "): " ++ tostring(desc : ec);
+        }
+        var lip, lp = srv.getListenAddress();
+        if(lip) this.bindHost = lip;
+        if(lp) this.bindPort = lp;
+        return true;
+    };
+
+    _startRemoteForward = function() {
+        var tr = this.sshClient.tr;
+        var extra = _wire.Writer()
+            .str(this.bindHost)
+            .u32(this.bindPort)
+            .build();
+        var pkt = _wire.Writer()
+            .byte(MSG_GLOBAL_REQUEST)
+            .str("tcpip-forward")
+            .bool(true)
+            .raw(extra)
+            .build();
+        var ok, err = tr.sendPacket(pkt);
+        if(!ok) return false, err : "发送 tcpip-forward 请求失败";
+
+        while(true) {
+            var rep, rerr = tr.recvPacket();
+            if(!rep) return false, rerr : "等待 tcpip-forward 响应超时";
+            var mt = rep[1];
+            if(mt == MSG_REQUEST_SUCCESS) {
+                if(this.bindPort == 0 && #rep >= 5) {
+                    var r = _wire.Reader(rep, 2);
+                    var assignedPort = r.readU32();
+                    if(assignedPort && assignedPort > 0) this.bindPort = assignedPort;
+                }
+                return true;
+            }
+            if(mt == MSG_REQUEST_FAILURE) {
+                return false, "SSH 服务端拒绝了远程端口转发 (-R " ++ tostring(this.bindPort) ++ ")";
+            }
+        }
+    };
+
+    _handleRemoteForwardedOpen = function(pkt) {
+        var tr = this.sshClient.tr;
+        var r = _wire.Reader(pkt, 2);
+        var chanType = r.readStr();
+        var senderId = r.readU32();
+        var remWin   = r.readU32() : 0;
+        var remMax   = r.readU32() : MAX_PACKET;
+        var connAddr = r.readStr() : "";
+        var connPort = r.readU32() : 0;
+        // DT-02: Only permit inbound forwarded-tcpip channels when explicitly running in -R remote mode
+        // and the server's reported connected_port matches our bound remote port.
+        if(this.mode != "remote" || chanType != "forwarded-tcpip" || (this.bindPort > 0 && connPort != this.bindPort)) {
+            tr.sendPacket(_wire.Writer().byte(MSG_CHANNEL_OPEN_FAILURE).u32(senderId).u32(1/*ADMINISTRATIVELY_PROHIBITED*/).str("forwarding not permitted").str("").build());
+            return;
+        }
+        var lid = this.nextChanId;
+        this.nextChanId += 1;
+        var ch = {
+            localId = lid;
+            remoteId = senderId;
+            localWindow = INIT_WINDOW;
+            remoteWindow = remWin;
+            remoteMaxPkt = (remMax < 1024) ? 1024 : remMax;
+            opened = false;
+            closed = false;
+            pendingTx = {};
+            activeCounted = true;
+        };
+        this.channels[lid] = ch;
+        this.activeConns += 1;
+        this.totalConns += 1;
+
+        var tun = this;
+        _aio.spawn(function() {
+            var conn = _aio.connect(tun.targetHost, tun.targetPort);
+            if(!conn || ch.closed) {
+                if(conn) conn.close();
+                tr.sendPacket(_wire.Writer().byte(MSG_CHANNEL_OPEN_FAILURE).u32(senderId).u32(2).str("connect failed").str("").build());
+                tun._closeChannel(lid, false);
+                return;
+            }
+            ch.aioConn = conn;
+            ch.opened = true;
+            tr.sendPacket(_wire.Writer().byte(MSG_CHANNEL_OPEN_CONFIRM).u32(senderId).u32(lid).u32(INIT_WINDOW).u32(MAX_PACKET).build());
+            tun._flushChannelTx(ch);
+
+            while(tun.running && !ch.closed) {
+                var d = conn.recv(16384);
+                if(d === null || #d == 0) break;
+                tun._sendChannelData(lid, d);
+            }
+            tun._closeChannel(lid, true);
+        });
+    };
+
+    start = function() {
+        var o = this.cfg;
+        var host = ..string.trim(tostring(o.host : ""));
+        if(#host == 0) return false, "SSH 主机地址不能为空";
+
+        this.hostKeyPending = null;
+        var cli = ..ssh.client();
+        var connectCfg = ..ditterm.sshSession.buildConnectConfig(o, this);
+
+        var ok, err = cli.connect(connectCfg);
+        if(!ok) {
+            if(this.hostKeyPending) {
+                this.lastErr = "HOST_KEY_CONFIRM_REQUIRED";
+                return false, "HOST_KEY_CONFIRM_REQUIRED";
+            }
+            this.lastErr = tostring(err : "SSH 隧道认证失败");
+            return false, this.lastErr;
+        }
+        this.sshClient = cli;
+        this.running = true;
+        this.startedAt = tonumber(..time());
+
+        if(this.mode == "remote") {
+            var rok, rerr = this._startRemoteForward();
+            if(!rok) {
+                this.stop();
+                this.lastErr = tostring(rerr);
+                return false, this.lastErr;
+            }
+        } else {
+            var lok, lerr = this._startLocalServer();
+            if(!lok) {
+                this.stop();
+                this.lastErr = tostring(lerr);
+                return false, this.lastErr;
+            }
+        }
+        this.lastErr = "";
+        return true;
+    };
+
+    pump = function() {
+        if(!this.running || !this.sshClient || !this.sshClient.tr) return;
+        var tr = this.sshClient.tr;
+        if(tr.closed) {
+            this.lastErr = tr.lastErr : "SSH 隧道连接已断开";
+            this.stop();
+            return;
+        }
+        tr.drainPull();
+
+        while(#tr.rxQueue > 0) {
+            var pkt = ..table.remove(tr.rxQueue, 1);
+            if(!pkt || #pkt == 0) continue;
+            var mt = pkt[1];
+
+            if(mt == 1/*DISCONNECT*/) {
+                this.lastErr = "SSH 服务端断开连接";
+                this.stop();
+                return;
+            }
+            if(mt == 2/*IGNORE*/ || mt == 4/*DEBUG*/ || mt == 7/*EXT_INFO*/) continue;
+            if(mt == MSG_GLOBAL_REQUEST) {
+                var gr = _wire.Reader(pkt, 2);
+                gr.readStr();
+                if(gr.readBool()) tr.sendPacket(_wire.putByte(MSG_REQUEST_FAILURE));
+                continue;
+            }
+            if(mt == MSG_CHANNEL_OPEN) {
+                this._handleRemoteForwardedOpen(pkt);
+                continue;
+            }
+
+            var r = _wire.Reader(pkt, 2);
+            var recip = r.readU32();
+            var ch = (recip !== null) ? this.channels[recip] : null;
+            if(!ch) continue;
+
+            if(mt == MSG_CHANNEL_OPEN_CONFIRM) {
+                ch.remoteId = r.readU32();
+                ch.remoteWindow = r.readU32() : 0;
+                ch.remoteMaxPkt = r.readU32() : MAX_PACKET;
+                if(ch.remoteMaxPkt < 1024) ch.remoteMaxPkt = 1024;
+                ch.opened = true;
+                if(ch.onOpened) ch.onOpened(true);
+                this._flushChannelTx(ch);
+            } elseif(mt == MSG_CHANNEL_OPEN_FAILURE) {
+                if(ch.onOpened) ch.onOpened(false);
+                this._closeChannel(recip, false);
+            } elseif(mt == MSG_CHANNEL_WINDOW_ADJ) {
+                var add = r.readU32() : 0;
+                ch.remoteWindow += add;
+                this._flushChannelTx(ch);
+            } elseif(mt == MSG_CHANNEL_DATA) {
+                var data = r.readStr() : "";
+                ch.localWindow -= #data;
+                if(ch.localWindow < INIT_WINDOW / 2) {
+                    var add = INIT_WINDOW - ch.localWindow;
+                    ch.localWindow = INIT_WINDOW;
+                    if(ch.remoteId !== null) {
+                        tr.sendPacket(_wire.Writer().byte(MSG_CHANNEL_WINDOW_ADJ).u32(ch.remoteId).u32(add).build());
+                    }
+                }
+                if(#data > 0) {
+                    this.bytesOut += #data;
+                    if(ch.cid && this.tcpSrv) {
+                        this.tcpSrv.send(ch.cid, data);
+                    } elseif(ch.aioConn) {
+                        ch.aioConn.send(data);
+                    }
+                }
+            } elseif(mt == MSG_CHANNEL_EOF || mt == MSG_CHANNEL_CLOSE) {
+                this._closeChannel(recip, mt == MSG_CHANNEL_EOF);
+            }
+        }
+    };
+
+    stop = function() {
+        this.running = false;
+        var lids = {};
+        for(lid, _ in this.channels) ..table.push(lids, lid);
+        for(i = 1; #lids; 1) this._closeChannel(lids[i], true);
+
+        if(this.tcpSrv) {
+            try { this.tcpSrv.stop(); } catch(e) {}
+            this.tcpSrv = null;
+        }
+        if(this.sshClient) {
+            try { this.sshClient.close(); } catch(e) {}
+            this.sshClient = null;
+        }
+        this.activeConns = 0;
+        return true;
+    };
+}

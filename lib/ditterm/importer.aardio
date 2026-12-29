@@ -1,0 +1,326 @@
+// DIT DitTerm Importer / Exporter: JSON Backup, OpenSSH ~/.ssh/config & MobaXterm .mxtsessions Parser
+
+import JSON;
+import ditterm.store;
+
+namespace ditterm.importer;
+
+var _trim = ..string.trim;
+var _lower = ..string.lower;
+var _slice = ..string.slice;
+
+// ---- 1. Export DitTerm Sessions JSON ----
+exportJson = function() {
+    var doc = ..ditterm.store.loadSessionsDoc();
+    return ..JSON.stringify({
+        format = "ditterm-sessions-v1";
+        exportedAt = tonumber(..time());
+        folders = doc.folders;
+        sessions = doc.sessions;
+    }, true);
+};
+
+// ---- 2. Import DitTerm JSON ----
+importJson = function(jsonText) {
+    var parsed = ..JSON.tryParse(tostring(jsonText : ""));
+    if(..type(parsed) != "table") return null, "无效的 JSON 格式";
+    var doc = ..ditterm.store.loadSessionsDoc();
+
+    var folderMap = {};
+    for(i = 1; #doc.folders; 1) {
+        folderMap[doc.folders[i].name] = doc.folders[i].id;
+    }
+
+    var idRemap = {};
+    var addedFolders = 0;
+    var inFolders = (..type(parsed.folders) == "table") ? parsed.folders : {};
+    for(i = 1; #inFolders; 1) {
+        var f = inFolders[i];
+        if(..type(f) != "table" || !f.name) continue;
+        if(folderMap[f.name]) {
+            idRemap[f.id] = folderMap[f.name];
+        } else {
+            var nf = {
+                id = ..ditterm.store.newId("fld");
+                name = _trim(tostring(f.name));
+                parentId = "";
+                expanded = true;
+            };
+            ..table.push(doc.folders, nf);
+            folderMap[nf.name] = nf.id;
+            idRemap[f.id] = nf.id;
+            addedFolders += 1;
+        }
+    }
+
+    var ALLOWED_SESSION_KEYS = {
+        name = true; type = true; folderId = true; color = true; icon = true;
+        shell = true; cwd = true; distro = true;
+        host = true; port = true; user = true; keyFile = true; proxy = true;
+        keepAliveSec = true; autoSftp = true;
+        portName = true; baudRate = true; dataBits = true; parity = true; stopBits = true; flowControl = true;
+        passive = true; domain = true; width = true; height = true; fullscreen = true;
+        redirectClipboard = true; viewOnly = true;
+    };
+    var DANGEROUS_KEYS = {
+        command = true; startupCmd = true; redirectDrives = true; password = true; passphrase = true;
+    };
+
+    var addedSessions = 0;
+    var strippedCount = 0;
+    var inSessions = (..type(parsed.sessions) == "table") ? parsed.sessions : {};
+    var now = tonumber(..time());
+    for(i = 1; #inSessions; 1) {
+        var s = inSessions[i];
+        if(..type(s) != "table" || !s.name) continue;
+        var item = {};
+        for(k, v in s) {
+            if(ALLOWED_SESSION_KEYS[k]) {
+                item[k] = v;
+            } elseif(DANGEROUS_KEYS[k] && v && v !== false && #tostring(v) > 0) {
+                strippedCount += 1;
+            }
+        }
+        item.id = ..ditterm.store.newId("sess");
+        if(s.folderId && idRemap[s.folderId]) {
+            item.folderId = idRemap[s.folderId];
+        }
+        item.createdAt = now;
+        item.updatedAt = now;
+        ..table.push(doc.sessions, item);
+        addedSessions += 1;
+    }
+
+    ..ditterm.store.saveSessionsDoc(doc);
+    return {
+        addedFolders = addedFolders;
+        addedSessions = addedSessions;
+        strippedCount = strippedCount;
+        sessionsDoc = doc;
+    };
+};
+
+// ---- 3. Parse & Import OpenSSH ~/.ssh/config ----
+parseSshConfig = function(text) {
+    var hosts = {};
+    var current = null;
+    var homeDir = ..string.getenv("USERPROFILE") : "";
+
+    var flushCurrent = function() {
+        if(!current || !current.alias) return;
+        // Skip wildcard patterns like '*' or '*.corp'
+        if(..string.indexOf(current.alias, "*") !== null || ..string.indexOf(current.alias, "?") !== null) {
+            current = null;
+            return;
+        }
+        ..table.push(hosts, {
+            name = current.alias;
+            type = "ssh";
+            host = current.hostName : current.alias;
+            port = tonumber(current.port) : 22;
+            user = current.user : "root";
+            keyFile = current.identityFile : "";
+            color = "#22c55e";
+        });
+        current = null;
+    };
+
+    var lines = ..string.split(tostring(text : ""), '\n');
+    for(i = 1; #lines; 1) {
+        var ln = _trim(lines[i]);
+        if(#ln == 0 || ln[1] == 0x23) continue; // skip empty & '#'
+        var key, val = ..string.match(ln, "^(\S+)[\s=]+(.+)$");
+        if(!key || !val) continue;
+        key = _lower(key);
+        val = _trim(val);
+        // Strip surrounding quotes
+        if(#val >= 2 && ((val[1] == '"'[1] && val[#val] == '"'[1]) || (val[1] == "'"[1] && val[#val] == "'"[1]))) {
+            val = _slice(val, 2, #val - 1);
+        }
+
+        if(key == "host") {
+            flushCurrent();
+            // Take first alias if space-separated
+            var firstAlias = ..string.match(val, "^(\S+)");
+            current = { alias = firstAlias };
+        } elseif(current) {
+            if(key == "hostname") current.hostName = val;
+            elseif(key == "user") current.user = val;
+            elseif(key == "port") current.port = val;
+            elseif(key == "identityfile") {
+                if(..string.startsWith(val, "~/") || ..string.startsWith(val, "~\\")) {
+                    val = ..io.joinpath(homeDir, _slice(val, 3));
+                }
+                current.identityFile = val;
+            }
+        }
+    }
+    flushCurrent();
+    return hosts;
+};
+
+importSshConfig = function(textOrNull) {
+    var content = textOrNull;
+    if(!content || #_trim(content) == 0) {
+        var home = ..string.getenv("USERPROFILE");
+        var cfgPath = home ? ..io.joinpath(home, ".ssh", "config") : null;
+        if(!cfgPath || !..io.exist(cfgPath)) {
+            return null, "未找到 ~/.ssh/config 文件，请直接粘贴配置内容";
+        }
+        content = ..string.load(cfgPath);
+    }
+    var parsed = parseSshConfig(content);
+    if(#parsed == 0) return null, "未在 SSH Config 中解析到有效主机条目";
+
+    var doc = ..ditterm.store.loadSessionsDoc();
+    var folderName = "SSH Config";
+    var folderId = "";
+    for(i = 1; #doc.folders; 1) {
+        if(doc.folders[i].name == folderName) { folderId = doc.folders[i].id; break; }
+    }
+    if(#folderId == 0) {
+        var nf = { id = ..ditterm.store.newId("fld"); name = folderName; parentId = ""; expanded = true };
+        ..table.push(doc.folders, nf);
+        folderId = nf.id;
+    }
+
+    var now = tonumber(..time());
+    for(i = 1; #parsed; 1) {
+        var s = parsed[i];
+        s.id = ..ditterm.store.newId("sess");
+        s.folderId = folderId;
+        s.createdAt = now;
+        s.updatedAt = now;
+        ..table.push(doc.sessions, s);
+    }
+    ..ditterm.store.saveSessionsDoc(doc);
+    return { addedSessions = #parsed; sessionsDoc = doc };
+};
+
+// ---- 4. Parse & Import MobaXterm .mxtsessions ----
+parseMobaSessions = function(text) {
+    var result = {}; // { folderName, session }
+    var currentSubRep = "MobaXterm Import";
+    var inBookmarks = false;
+
+    var lines = ..string.split(tostring(text : ""), '\n');
+    for(i = 1; #lines; 1) {
+        var ln = _trim(lines[i]);
+        if(#ln == 0 || ln[1] == 0x3B || ln[1] == 0x23) continue; // ';' or '#'
+        if(ln[1] == '['[1] && ln[#ln] == ']'[1]) {
+            var sec = _slice(ln, 2, #ln - 1);
+            inBookmarks = ..string.startsWith(_lower(sec), "bookmarks");
+            currentSubRep = "MobaXterm Import";
+            continue;
+        }
+        if(!inBookmarks) continue;
+
+        var eq = ..string.indexOf(ln, "=");
+        if(!eq || eq <= 1) continue;
+        var k = _trim(_slice(ln, 1, eq - 1));
+        var v = _trim(_slice(ln, eq + 1));
+
+        if(_lower(k) == "subrep") {
+            currentSubRep = (#v > 0) ? v : "MobaXterm Import";
+            continue;
+        }
+        if(_lower(k) == "imgnum") continue;
+
+        // MobaXterm entry format: Name=#<icon>#<protoCode>%<field1>%<field2>%...
+        // SSH: #109#0%<host>%<port>%<user>%...%<keyPath>
+        var protoPart = ..string.match(v, "^#\d+#(.+)$");
+        if(!protoPart) continue;
+        var fields = ..string.split(protoPart, "%");
+        var pcode = tostring(fields[1] : "");
+
+        if(pcode == "0") {
+            // SSH session
+            var host = _trim(fields[2] : "");
+            var port = tonumber(fields[3]) : 22;
+            var user = _trim(fields[4] : "root");
+            if(#host > 0) {
+                var keyFile = "";
+                // MobaXterm stores private key path around field 15 if present
+                if(#fields >= 15 && #_trim(fields[15]) > 0 && ..string.indexOf(fields[15], ":") !== null) {
+                    keyFile = _trim(fields[15]);
+                }
+                ..table.push(result, {
+                    folder = currentSubRep;
+                    session = {
+                        name = k;
+                        type = "ssh";
+                        host = host;
+                        port = port;
+                        user = (#user > 0) ? user : "root";
+                        keyFile = keyFile;
+                        color = "#06b6d4";
+                    };
+                });
+            }
+        } elseif(pcode == "1") {
+            // Telnet (saved for Phase 3)
+            var host = _trim(fields[2] : "");
+            var port = tonumber(fields[3]) : 23;
+            if(#host > 0) {
+                ..table.push(result, {
+                    folder = currentSubRep;
+                    session = {
+                        name = k;
+                        type = "telnet";
+                        host = host;
+                        port = port;
+                        color = "#f59e0b";
+                    };
+                });
+            }
+        } elseif(pcode == "8") {
+            // Serial (saved for Phase 3)
+            var comPort = _trim(fields[2] : "COM1");
+            var baud = tonumber(fields[3]) : 115200;
+            ..table.push(result, {
+                folder = currentSubRep;
+                session = {
+                    name = k;
+                    type = "serial";
+                    portName = comPort;
+                    baudRate = baud;
+                    color = "#a855f7";
+                };
+            });
+        }
+    }
+    return result;
+};
+
+importMobaSessions = function(text) {
+    var parsed = parseMobaSessions(text);
+    if(#parsed == 0) return null, "未在 .mxtsessions 内容中解析到可导入的会话";
+
+    var doc = ..ditterm.store.loadSessionsDoc();
+    var folderMap = {};
+    for(i = 1; #doc.folders; 1) folderMap[doc.folders[i].name] = doc.folders[i].id;
+
+    var addedFolders = 0;
+    var now = tonumber(..time());
+    for(i = 1; #parsed; 1) {
+        var row = parsed[i];
+        var fname = row.folder : "MobaXterm Import";
+        var fid = folderMap[fname];
+        if(!fid) {
+            var nf = { id = ..ditterm.store.newId("fld"); name = fname; parentId = ""; expanded = true };
+            ..table.push(doc.folders, nf);
+            folderMap[fname] = nf.id;
+            fid = nf.id;
+            addedFolders += 1;
+        }
+        var s = row.session;
+        s.id = ..ditterm.store.newId("sess");
+        s.folderId = fid;
+        s.createdAt = now;
+        s.updatedAt = now;
+        ..table.push(doc.sessions, s);
+    }
+
+    ..ditterm.store.saveSessionsDoc(doc);
+    return { addedFolders = addedFolders; addedSessions = #parsed; sessionsDoc = doc };
+};

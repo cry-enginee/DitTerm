@@ -1,0 +1,12 @@
+[project]
+name = "DitTerm"
+version = "1.0.0"
+lang = "aardio"
+entry = "main.aardio"
+icon = "assets\\ditterm.ico"
+description = "MobaXterm-class all-in-one terminal & remote computing client built on DIT 2.0"
+
+[build]
+target = "win-x64-jit"
+gui = true
+icon = "assets\\ditterm.ico"

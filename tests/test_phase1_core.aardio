@@ -1,0 +1,92 @@
+// Phase 1 Core Unit Test: ditterm.store + ditterm.conpty
+import ditterm.store;
+import ditterm.conpty;
+import JSON;
+
+var assert = function(cond, msg) {
+    if(!cond) error("ASSERT FAILED: " ++ tostring(msg), 2);
+};
+
+// 1. Test store in isolated temp dir
+var tmpRoot = ..io.fullpath("data/_test_store");
+..io.createDir(tmpRoot);
+..io.remove(..io.joinpath(tmpRoot, "data", "settings.json"));
+..io.remove(..io.joinpath(tmpRoot, "data", "sessions.json"));
+ditterm.store.init(tmpRoot);
+
+var s0 = ditterm.store.loadSettings();
+assert(s0.theme == "mobaxterm-dark", "default theme");
+var s1 = ditterm.store.saveSettings({ fontSize = 16; theme = "dracula" });
+assert(s1 && s1.fontSize == 16 && s1.theme == "dracula", "saveSettings");
+var s2 = ditterm.store.loadSettings();
+assert(s2.fontSize == 16 && s2.theme == "dracula", "reloadSettings");
+
+var fld = ditterm.store.createFolder("Prod Servers", "");
+assert(fld && fld.id && fld.name == "Prod Servers", "createFolder");
+var fld2 = ditterm.store.renameFolder(fld.id, "Production");
+assert(fld2 && fld2.name == "Production", "renameFolder");
+
+var sess = ditterm.store.upsertSession({
+    name = "My Local PS";
+    type = "local";
+    shell = "powershell";
+    folderId = fld.id;
+});
+assert(sess && sess.id && sess.name == "My Local PS", "upsertSession insert");
+
+var sessUpd = ditterm.store.upsertSession({
+    id = sess.id;
+    name = "My Local PS Renamed";
+});
+assert(sessUpd && sessUpd.name == "My Local PS Renamed", "upsertSession update");
+
+var delOk = ditterm.store.deleteSession(sess.id);
+assert(delOk, "deleteSession");
+var delFldOk = ditterm.store.deleteFolder(fld.id);
+assert(delFldOk, "deleteFolder");
+
+io.print("[PASS] ditterm.store CRUD & settings");
+
+// 2. Test shell & WSL discovery
+var shells = ditterm.conpty.detectShells();
+assert(#shells >= 2, "detectShells >= 2");
+io.print("[PASS] detected shells:", #shells);
+
+var wsls = ditterm.conpty.listWslDistros();
+io.print("[PASS] detected WSL distros:", #wsls, JSON.stringify(wsls));
+
+// 3. Test real ConPTY spawn + write + resize + read + close
+var pty = ditterm.conpty.session({ shell = "cmd"; cols = 90; rows = 25 });
+var ok, err = pty.start();
+assert(ok, "conpty.start failed: " ++ tostring(err));
+assert(pty.pid > 0, "conpty pid > 0");
+assert(pty.resize(110, 32), "conpty.resize");
+
+// Wait briefly for cmd prompt, then echo and exit
+sleep(250);
+pty.write("echo DITTER_CONPTY_HELLO_12345\r\n");
+pty.write("exit\r\n");
+
+var collected = "";
+var deadline = time.tick() + 6000;
+while(time.tick() < deadline) {
+    var chunk, rerr = pty.readAvailable(8192);
+    if(chunk === null) break;
+    if(#chunk > 0) {
+        collected = collected ++ chunk;
+        if(string.indexOf(collected, "DITTER_CONPTY_HELLO_12345") !== null) {
+            break;
+        }
+    } else {
+        sleep(25);
+    }
+}
+pty.close();
+assert(string.indexOf(collected, "DITTER_CONPTY_HELLO_12345") !== null, "ConPTY output missing marker, got len=" ++ tostring(#collected));
+io.print("[PASS] ditterm.conpty real I/O + resize + clean exit (bytes=" ++ tostring(#collected) ++ ")");
+
+// Cleanup test store dir
+io.remove(io.joinpath(tmpRoot, "data", "settings.json"));
+io.remove(io.joinpath(tmpRoot, "data", "sessions.json"));
+
+io.print("ALL_PHASE1_CORE_TESTS_PASSED");

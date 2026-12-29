@@ -1,0 +1,272 @@
+// DIT DitTerm Protocol: Telnet (RFC 854 IAC Negotiation) & Raw TCP Terminal powered by hpsocket.tcpPullClient
+// Unified with DitTerm's hpsocket Proactor AIO loop; supports NAWS resize, TTYPE, ECHO/SGA & optional SOCKS5 proxy.
+
+import hpsocket.tcpPullClient;
+import hpsocket.socks5Client;
+
+namespace ditterm;
+
+var _hp    = ..hpsocket;
+var _aio   = ..aio;
+var _pack  = ..string.pack;
+var _slice = ..string.slice;
+
+// Telnet IAC constants (RFC 854 / 1073 / 1091)
+var IAC  = 255;
+var DONT = 254;
+var DO   = 253;
+var WONT = 252;
+var WILL = 251;
+var SB   = 250;
+var SE   = 240;
+
+var OPT_ECHO  = 1;
+var OPT_SGA   = 3;
+var OPT_TTYPE = 24;
+var OPT_NAWS  = 31;
+
+class telnetSession {
+    ctor(opts) {
+        opts = opts : {};
+        this.host = ..string.trim(tostring(opts.host : ""));
+        this.port = tonumber(opts.port) : (opts.rawMode ? 80 : 23);
+        this.rawMode = !!opts.rawMode;
+        this.proxy = (opts.proxy && #..string.trim(opts.proxy) > 0) ? ..string.trim(opts.proxy) : null;
+        this.timeout = tonumber(opts.timeout) : 10000;
+        this.cols = tonumber(opts.cols) : 100;
+        this.rows = tonumber(opts.rows) : 30;
+        this.termType = tostring(opts.term : "xterm-256color");
+
+        this.cli = null;
+        this.connected = false;
+        this.closed = false;
+        this.lastErr = "";
+        this.outQueue = {};
+        this.nawsEnabled = false;
+
+        // Telnet parser state machine
+        this.tState = 0; // 0=DATA, 1=IAC, 2=CMD(WILL/WONT/DO/DONT), 3=SB, 4=SB_IAC
+        this.tCmd = 0;
+        this.sbBuf = {};
+    };
+
+    _sendRaw = function(data) {
+        if(!this.cli || this.closed || !data || #data == 0) return false;
+        return this.cli.send(data);
+    };
+
+    _sendNaws = function() {
+        if(this.rawMode || !this.nawsEnabled || this.closed) return;
+        var c = tonumber(this.cols) : 100;
+        var r = tonumber(this.rows) : 30;
+        if(c < 1) c = 1;
+        if(c > 65535) c = 65535;
+        if(r < 1) r = 1;
+        if(r > 65535) r = 65535;
+        // RFC 1073: Any 0xFF (IAC) byte in NAWS width/height MUST be doubled as IAC IAC
+        var raw4 = { (c >> 8) & 0xFF; c & 0xFF; (r >> 8) & 0xFF; r & 0xFF };
+        var pkt = _pack(IAC, SB, OPT_NAWS);
+        for(i = 1; 4; 1) {
+            pkt = pkt ++ _pack(raw4[i]);
+            if(raw4[i] == IAC) pkt = pkt ++ _pack(IAC);
+        }
+        pkt = pkt ++ _pack(IAC, SE);
+        this._sendRaw(pkt);
+    };
+
+    _handleTelnetOption = function(cmd, opt) {
+        if(cmd == DO) {
+            if(opt == OPT_NAWS) {
+                this.nawsEnabled = true;
+                this._sendRaw(_pack(IAC, WILL, OPT_NAWS));
+                this._sendNaws();
+            } elseif(opt == OPT_TTYPE) {
+                this._sendRaw(_pack(IAC, WILL, OPT_TTYPE));
+            } elseif(opt == OPT_SGA) {
+                this._sendRaw(_pack(IAC, WILL, OPT_SGA));
+            } else {
+                this._sendRaw(_pack(IAC, WONT, opt));
+            }
+        } elseif(cmd == WILL) {
+            if(opt == OPT_ECHO || opt == OPT_SGA) {
+                this._sendRaw(_pack(IAC, DO, opt));
+            } else {
+                this._sendRaw(_pack(IAC, DONT, opt));
+            }
+        } elseif(cmd == DONT) {
+            if(opt == OPT_NAWS) this.nawsEnabled = false;
+            this._sendRaw(_pack(IAC, WONT, opt));
+        } elseif(cmd == WONT) {
+            this._sendRaw(_pack(IAC, DONT, opt));
+        }
+    };
+
+    _handleSubneg = function(bytes) {
+        if(#bytes >= 2 && bytes[1] == OPT_TTYPE && bytes[2] == 1/*SEND*/) {
+            var reply = _pack(IAC, SB, OPT_TTYPE, 0/*IS*/) ++ this.termType ++ _pack(IAC, SE);
+            this._sendRaw(reply);
+        }
+    };
+
+    _processIncoming = function(chunk) {
+        if(!chunk || #chunk == 0) return;
+        if(this.rawMode) {
+            ..table.push(this.outQueue, chunk);
+            return;
+        }
+        var outBytes = {};
+        var n = #chunk;
+        for(i = 1; n; 1) {
+            var b = chunk[i] & 0xFF;
+            if(this.tState == 0) {
+                if(b == IAC) {
+                    this.tState = 1;
+                } else {
+                    ..table.push(outBytes, _pack(b));
+                }
+            } elseif(this.tState == 1) {
+                if(b == IAC) {
+                    ..table.push(outBytes, _pack(IAC));
+                    this.tState = 0;
+                } elseif(b == DO || b == DONT || b == WILL || b == WONT) {
+                    this.tCmd = b;
+                    this.tState = 2;
+                } elseif(b == SB) {
+                    this.sbBuf = {};
+                    this.tState = 3;
+                } else {
+                    // Two-byte IAC command (NOP, GA, etc.)
+                    this.tState = 0;
+                }
+            } elseif(this.tState == 2) {
+                this._handleTelnetOption(this.tCmd, b);
+                this.tState = 0;
+            } elseif(this.tState == 3) {
+                if(b == IAC) {
+                    this.tState = 4;
+                } else {
+                    // DT-09: Cap subnegotiation buffer to 1024 bytes to prevent unbounded memory DoS
+                    if(#this.sbBuf < 1024) ..table.push(this.sbBuf, b);
+                }
+            } elseif(this.tState == 4) {
+                if(b == SE) {
+                    this._handleSubneg(this.sbBuf);
+                    this.sbBuf = {};
+                    this.tState = 0;
+                } elseif(b == IAC) {
+                    if(#this.sbBuf < 1024) ..table.push(this.sbBuf, IAC);
+                    this.tState = 3;
+                } else {
+                    this.tState = 0;
+                }
+            }
+        }
+        if(#outBytes > 0) {
+            ..table.push(this.outQueue, ..string.join(outBytes, ""));
+        }
+    };
+
+    connect = function() {
+        if(#this.host == 0) return false, "目标主机地址不能为空";
+        var me = this;
+        var connectDone = false;
+
+        var cli = ..hpsocket.tcpPullClient({ readChunk = 16384 });
+        this.cli = cli;
+
+        cli.onConnect = function() {
+            me.connected = true;
+            connectDone = true;
+            return _hp.HR_OK;
+        };
+        cli.onPullReceive = function() {
+            if(#cli.hpPullBuf > 0) {
+                var data = cli.fetchString(#cli.hpPullBuf);
+                if(data && #data > 0) me._processIncoming(data);
+            }
+            return _hp.HR_OK;
+        };
+        cli.onClose = function(c) {
+            me.closed = true;
+            me.connected = false;
+            connectDone = true;
+            if(#me.lastErr == 0) {
+                var ec, desc = c.lasterr();
+                me.lastErr = desc : ("socket closed " ++ tostring(ec));
+            }
+            return _hp.HR_OK;
+        };
+
+        if(this.proxy) {
+            var s5 = ..hpsocket.socks5Client(this.proxy);
+            s5.timeout = this.timeout;
+            var sok, serr = s5.connect(this.host, this.port);
+            if(!sok) {
+                this.lastErr = "SOCKS5 代理连接失败: " ++ tostring(serr);
+                return false, this.lastErr;
+            }
+            var rawConn, preBuf = s5.takeAioConn();
+            if(!cli.attachConn(rawConn, preBuf, this.host, this.port)) {
+                this.lastErr = "SOCKS5 隧道挂载失败";
+                return false, this.lastErr;
+            }
+            this.connected = true;
+            connectDone = true;
+        } else {
+            if(!cli.start(this.host, this.port, true)) {
+                return false, "TCP 连接启动失败 (" ++ this.host ++ ":" ++ tostring(this.port) ++ ")";
+            }
+        }
+
+        var deadline = _hp.nowMs() + this.timeout;
+        while(!connectDone && _hp.nowMs() < deadline) {
+            _aio.poll(10);
+        }
+        if(!this.connected) {
+            try { cli.stop(); } catch(e) {}
+            var emsg = tostring(this.lastErr : "");
+            if(#emsg == 0) emsg = "连接超时或被拒绝 (" ++ this.host ++ ":" ++ tostring(this.port) ++ ")";
+            return false, emsg;
+        }
+        return true;
+    };
+
+    write = function(data) {
+        if(this.closed || !this.cli) return false;
+        var s = tostring(data : "");
+        if(#s == 0) return true;
+        if(!this.rawMode) {
+            // Escape literal 0xFF as IAC IAC in Telnet stream
+            s = ..string.replace(s, '\xFF', '\xFF\xFF');
+        }
+        return this._sendRaw(s);
+    };
+
+    resize = function(cols, rows) {
+        this.cols = tonumber(cols) : this.cols;
+        this.rows = tonumber(rows) : this.rows;
+        this._sendNaws();
+        return true;
+    };
+
+    pollData = function() {
+        if(this.cli && #this.cli.hpPullBuf > 0) {
+            var more = this.cli.fetchString(#this.cli.hpPullBuf);
+            if(more && #more > 0) this._processIncoming(more);
+        }
+        var data = "";
+        if(#this.outQueue > 0) {
+            data = (#this.outQueue == 1) ? this.outQueue[1] : ..string.join(this.outQueue, "");
+            this.outQueue = {};
+        }
+        return data, this.closed, 0;
+    };
+
+    close = function() {
+        if(this.closed && !this.cli) return;
+        this.closed = true;
+        this.connected = false;
+        try { if(this.cli) this.cli.stop(); } catch(e) {}
+        this.cli = null;
+    };
+}

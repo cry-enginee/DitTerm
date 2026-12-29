@@ -1,0 +1,14 @@
+data/
+dist/*
+!dist/DitTerm.exe
+build/
+*.log
+*.tmp
+*.rdp
+*.pem
+*.key
+known_hosts
+vault.json
+sessions.json
+.DS_Store
+Thumbs.db

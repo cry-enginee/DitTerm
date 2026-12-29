@@ -1,0 +1,367 @@
+// DIT DitTerm Protocol: Windows Native ConPTY (CreatePseudoConsole) + Local Shell & WSL Discovery
+// Provides true interactive terminal I/O (ANSI/VT100, PowerShell, CMD, Git Bash, WSL) with live Resize.
+
+namespace ditterm.conpty;
+
+var k32 = ::Kernel32;
+
+var apiCreatePipe           = k32.api("CreatePipe", "bool(pointer& hRead, pointer& hWrite, pointer lpAttr, INT nSize)");
+var apiCreatePseudoConsole  = k32.api("CreatePseudoConsole", "int(INT size, pointer hInput, pointer hOutput, INT dwFlags, pointer& phPC)");
+var apiResizePseudoConsole  = k32.api("ResizePseudoConsole", "int(pointer hPC, INT size)");
+var apiClosePseudoConsole   = k32.api("ClosePseudoConsole", "void(pointer hPC)");
+var apiInitAttrList         = k32.api("InitializeProcThreadAttributeList", "bool(pointer lpList, INT dwCount, INT dwFlags, ADDR& lpSize)");
+var apiUpdateAttr           = k32.api("UpdateProcThreadAttribute", "bool(pointer lpList, INT dwFlags, ADDR attr, pointer lpValue, ADDR cbSize, pointer lpPrev, pointer lpRetSize)");
+var apiDeleteAttrList       = k32.api("DeleteProcThreadAttributeList", "void(pointer lpList)");
+var apiCreateProcessW       = k32.api("CreateProcessW", "bool(ustring appName, pointer cmdLine, pointer procAttr, pointer thAttr, bool inherit, INT flags, pointer env, ustring curDir, struct& si, struct& pi)");
+var apiWriteFile            = k32.api("WriteFile", "bool(pointer hFile, string buf, INT nBytes, INT& written, pointer ov)");
+var apiReadFile             = k32.api("ReadFile", "bool(pointer hFile, pointer buf, INT nBytes, INT& read, pointer ov)");
+var apiPeekNamedPipe        = k32.api("PeekNamedPipe", "bool(pointer hPipe, pointer buf, INT sz, INT& rd, INT& avail, INT& left)");
+var apiCloseHandle          = k32.api("CloseHandle", "bool(pointer hObj)");
+var apiTerminateProcess     = k32.api("TerminateProcess", "bool(pointer hProc, INT exitCode)");
+var apiWaitSingle           = k32.api("WaitForSingleObject", "INT(pointer hObj, INT ms)");
+var apiGetExitCode          = k32.api("GetExitCodeProcess", "bool(pointer hProc, INT& code)");
+var apiGetLastError         = k32.api("GetLastError", "INT()");
+var apiSearchPathW          = k32.api("SearchPathW", "INT(pointer path, ustring fileName, pointer ext, INT bufLen, pointer buf, pointer filePart)");
+var apiCancelIoEx           = k32.api("CancelIoEx", "bool(pointer hFile, pointer ov)");
+
+var PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016;
+var EXTENDED_STARTUPINFO_PRESENT        = 0x00080000;
+var CREATE_NO_WINDOW                    = 0x08000000;
+
+var packCoord = function(cols, rows) {
+    cols = tonumber(cols) : 100;
+    rows = tonumber(rows) : 30;
+    if(cols < 10) cols = 10;
+    if(cols > 1000) cols = 1000;
+    if(rows < 4) rows = 4;
+    if(rows > 400) rows = 400;
+    return ((rows & 0xFFFF) << 16) | (cols & 0xFFFF);
+};
+
+var findExecutable = function(exeName) {
+    var buf = ..raw.buffer(1024);
+    var n = apiSearchPathW(null, exeName, null, 512, buf, null);
+    if(n && n > 0) {
+        return ..string.fromUtf16(buf, 65001, n);
+    }
+    return null;
+};
+
+detectShells = function() {
+    var shells = {};
+    var pwshPath = findExecutable("pwsh.exe");
+    if(pwshPath) {
+        ..table.push(shells, { id = "pwsh"; name = "PowerShell 7 (pwsh)"; exe = pwshPath; icon = "powershell" });
+    }
+    var psPath = findExecutable("powershell.exe") : "powershell.exe";
+    ..table.push(shells, { id = "powershell"; name = "Windows PowerShell"; exe = psPath; icon = "powershell" });
+
+    var cmdPath = findExecutable("cmd.exe") : "cmd.exe";
+    ..table.push(shells, { id = "cmd"; name = "Command Prompt (CMD)"; exe = cmdPath; icon = "cmd" });
+
+    var gitBashCands = {
+        "C:\Program Files\Git\bin\bash.exe";
+        "C:\Program Files (x86)\Git\bin\bash.exe";
+    };
+    var pf = ..string.getenv("ProgramFiles");
+    if(pf) ..table.push(gitBashCands, ..io.joinpath(pf, "Git\bin\bash.exe"));
+    for(i = 1; #gitBashCands; 1) {
+        if(..io.exist(gitBashCands[i])) {
+            ..table.push(shells, { id = "gitbash"; name = "Git Bash"; exe = gitBashCands[i]; icon = "bash" });
+            break;
+        }
+    }
+    return shells;
+};
+
+listWslDistros = function() {
+    var wslExe = findExecutable("wsl.exe");
+    if(!wslExe) return {};
+    var distros = {};
+    try {
+        // wsl.exe -l -q outputs UTF-16LE on Windows; strip NUL bytes cleanly
+        var p = ..io.popen('wsl.exe -l -q 2>NUL', "rb");
+        if(p) {
+            var rawOut = p.read(-1) : "";
+            p.close();
+            if(#rawOut > 0) {
+                // Detect UTF-16LE (many 0x00 bytes)
+                var hasNul = (..string.indexOf(rawOut, '\0') !== null);
+                var text = hasNul ? ..string.fromUtf16(rawOut, 65001, -1) : rawOut;
+                // Remove BOM if any
+                if(#text >= 3 && text[1] == 0xEF && text[2] == 0xBB && text[3] == 0xBF) {
+                    text = ..string.slice(text, 4);
+                }
+                for line in ..string.gmatch(text, "[^\r\n]+") {
+                    var name = ..string.trim(line);
+                    if(#name > 0 && !..string.startsWith(name, "Windows Subsystem")) {
+                        ..table.push(distros, name);
+                    }
+                }
+            }
+        }
+    } catch(e) {}
+    return distros;
+};
+
+resolveCommandLine = function(opts) {
+    opts = opts : {};
+    var shell = ..string.lower(tostring(opts.shell : "powershell"));
+    if(opts.command && #..string.trim(opts.command) > 0) {
+        return opts.command;
+    }
+    if(shell == "pwsh") {
+        var p = findExecutable("pwsh.exe");
+        return p ? ('"' ++ p ++ '" -NoLogo') : "powershell.exe -NoLogo";
+    }
+    if(shell == "cmd") {
+        return "cmd.exe";
+    }
+    if(shell == "gitbash" || shell == "bash") {
+        var gb = "C:\Program Files\Git\bin\bash.exe";
+        if(..io.exist(gb)) return '"' ++ gb ++ '" --login -i';
+        return "bash.exe";
+    }
+    if(shell == "wsl") {
+        var distro = ..string.trim(tostring(opts.distro : ""));
+        if(#distro > 0) return 'wsl.exe -d "' ++ distro ++ '"';
+        return "wsl.exe";
+    }
+    return "powershell.exe -NoLogo";
+};
+
+class session {
+    ctor(opts) {
+        this.opts = opts : {};
+        this.hPC = null;
+        this.hPipeInWrite = null;
+        this.hPipeOutRead = null;
+        this.hProcess = null;
+        this.hThread = null;
+        this.pid = 0;
+        this.cols = tonumber(this.opts.cols) : 100;
+        this.rows = tonumber(this.opts.rows) : 30;
+        this.closed = false;
+    };
+
+    start = function() {
+        if(!apiCreatePseudoConsole) {
+            return false, "ConPTY (CreatePseudoConsole) requires Windows 10 1809+";
+        }
+
+        var ok1, hInRead, hInWrite = apiCreatePipe(null, null, null, 0);
+        if(!ok1) return false, "CreatePipe(in) failed: " ++ tostring(apiGetLastError());
+
+        var ok2, hOutRead, hOutWrite = apiCreatePipe(null, null, null, 0);
+        if(!ok2) {
+            apiCloseHandle(hInRead);
+            apiCloseHandle(hInWrite);
+            return false, "CreatePipe(out) failed: " ++ tostring(apiGetLastError());
+        }
+
+        var coord = packCoord(this.cols, this.rows);
+        var hr, hPC = apiCreatePseudoConsole(coord, hInRead, hOutWrite, 0, null);
+        if(hr != 0 || !hPC) {
+            apiCloseHandle(hInRead);
+            apiCloseHandle(hInWrite);
+            apiCloseHandle(hOutRead);
+            apiCloseHandle(hOutWrite);
+            return false, "CreatePseudoConsole failed hr=" ++ tostring(hr);
+        }
+
+        // Prepare PROC_THREAD_ATTRIBUTE_LIST
+        var attrSize = 0;
+        var _, reqSize = apiInitAttrList(null, 1, 0, 0);
+        attrSize = reqSize;
+        if(!attrSize || attrSize <= 0) attrSize = 64;
+        var attrBuf = ..raw.buffer(attrSize);
+        var okInit, _ = apiInitAttrList(attrBuf, 1, 0, attrSize);
+        if(!okInit) {
+            apiClosePseudoConsole(hPC);
+            apiCloseHandle(hInRead);
+            apiCloseHandle(hInWrite);
+            apiCloseHandle(hOutRead);
+            apiCloseHandle(hOutWrite);
+            return false, "InitializeProcThreadAttributeList failed: " ++ tostring(apiGetLastError());
+        }
+
+        // IMPORTANT: For PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, lpValue is hPC itself (not &hPC)!
+        var okUpd = apiUpdateAttr(
+            attrBuf,
+            0,
+            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+            hPC,
+            .._PTR_SIZE,
+            null,
+            null
+        );
+        if(!okUpd) {
+            apiDeleteAttrList(attrBuf);
+            apiClosePseudoConsole(hPC);
+            apiCloseHandle(hInRead);
+            apiCloseHandle(hInWrite);
+            apiCloseHandle(hOutRead);
+            apiCloseHandle(hOutWrite);
+            return false, "UpdateProcThreadAttribute failed: " ++ tostring(apiGetLastError());
+        }
+
+        var siEx = {
+            INT cb;
+            pointer lpReserved;
+            pointer lpDesktop;
+            pointer lpTitle;
+            INT dwX; INT dwY; INT dwXSize; INT dwYSize;
+            INT dwXCountChars; INT dwYCountChars; INT dwFillAttribute;
+            INT dwFlags = 0x100; // STARTF_USESTDHANDLES with NULL handles so child always binds ConPTY
+            WORD wShowWindow; WORD cbReserved2;
+            pointer lpReserved2;
+            pointer hStdInput; pointer hStdOutput; pointer hStdError;
+            pointer lpAttributeList;
+        };
+        siEx.cb = ..raw.sizeof(siEx);
+        siEx.lpAttributeList = ..raw.toPointer(attrBuf);
+
+        var pi = {
+            pointer hProcess;
+            pointer hThread;
+            INT dwProcessId;
+            INT dwThreadId;
+        };
+
+        var cmdStr = ..ditterm.conpty.resolveCommandLine(this.opts);
+        // CreateProcessW requires a mutable UTF-16 buffer for lpCommandLine
+        var cmdUtf16 = ..string.toUtf16(cmdStr);
+        var cmdBuf = ..raw.buffer(#cmdUtf16 + 4, cmdUtf16);
+
+        var cwd = this.opts.cwd;
+        if(cwd && #..string.trim(cwd) > 0 && ..io.exist(cwd)) {
+            cwd = ..io.fullpath(cwd);
+        } else {
+            cwd = null;
+        }
+
+        var okProc;
+        okProc, siEx, pi = apiCreateProcessW(
+            null,
+            cmdBuf,
+            null,
+            null,
+            false,
+            EXTENDED_STARTUPINFO_PRESENT,
+            null,
+            cwd,
+            siEx,
+            pi
+        );
+
+        apiDeleteAttrList(attrBuf);
+        // Parent no longer needs the ConPTY-side ends of the pipes
+        apiCloseHandle(hInRead);
+        apiCloseHandle(hOutWrite);
+
+        if(!okProc) {
+            var errCode = apiGetLastError();
+            apiClosePseudoConsole(hPC);
+            apiCloseHandle(hInWrite);
+            apiCloseHandle(hOutRead);
+            return false, "CreateProcessW failed (" ++ tostring(errCode) ++ "): " ++ cmdStr;
+        }
+
+        this.hPC = hPC;
+        this.hPipeInWrite = hInWrite;
+        this.hPipeOutRead = hOutRead;
+        this.hProcess = pi.hProcess;
+        this.hThread = pi.hThread;
+        this.pid = pi.dwProcessId;
+        this.cmdLine = cmdStr;
+        return true;
+    };
+
+    write = function(data) {
+        if(this.closed || !this.hPipeInWrite) return false, "closed";
+        var s = tostring(data : "");
+        if(#s == 0) return true, 0;
+        var ok, written = apiWriteFile(this.hPipeInWrite, s, #s, 0, null);
+        return !!ok, written;
+    };
+
+    readAvailable = function(maxBytes) {
+        if(this.closed || !this.hPipeOutRead) return null;
+        var pk, rd, avail = apiPeekNamedPipe(this.hPipeOutRead, null, 0, 0, 0, 0);
+        if(!pk) return null, "pipe_closed";
+        if(!avail || avail <= 0) return "";
+        maxBytes = maxBytes : 16384;
+        var toRead = (avail < maxBytes) ? avail : maxBytes;
+        var buf = ..raw.buffer(toRead);
+        var ok, n = apiReadFile(this.hPipeOutRead, buf, toRead, 0, null);
+        if(!ok || !n || n <= 0) return null, "eof";
+        return ..string.slice(tostring(buf), 1, n);
+    };
+
+    readSync = function(maxBytes) {
+        if(this.closed || !this.hPipeOutRead) return null;
+        maxBytes = maxBytes : 4096;
+        var buf = ..raw.buffer(maxBytes);
+        var ok, n = apiReadFile(this.hPipeOutRead, buf, maxBytes, 0, null);
+        if(!ok || !n || n <= 0) return null;
+        return ..string.slice(tostring(buf), 1, n);
+    };
+
+    getReadHandleNum = function() {
+        return this.hPipeOutRead ? tonumber(this.hPipeOutRead) : 0;
+    };
+
+    getProcessHandleNum = function() {
+        return this.hProcess ? tonumber(this.hProcess) : 0;
+    };
+
+    resize = function(cols, rows) {
+        if(this.closed || !this.hPC) return false;
+        this.cols = tonumber(cols) : this.cols;
+        this.rows = tonumber(rows) : this.rows;
+        var hr = apiResizePseudoConsole(this.hPC, packCoord(this.cols, this.rows));
+        return hr == 0;
+    };
+
+    isAlive = function() {
+        if(this.closed || !this.hProcess) return false;
+        return apiWaitSingle(this.hProcess, 0) == 258/*WAIT_TIMEOUT*/;
+    };
+
+    getExitCode = function() {
+        if(!this.hProcess) return -1;
+        var ok, code = apiGetExitCode(this.hProcess, 0);
+        return ok ? code : -1;
+    };
+
+    close = function() {
+        if(this.closed) return;
+        this.closed = true;
+
+        // ClosePseudoConsole first signals ConPTY to detach & send EOF to output pipe
+        if(this.hPC) {
+            apiClosePseudoConsole(this.hPC);
+            this.hPC = null;
+        }
+        if(this.hProcess) {
+            if(apiWaitSingle(this.hProcess, 150) == 258) {
+                apiTerminateProcess(this.hProcess, 0);
+            }
+            apiCloseHandle(this.hProcess);
+            this.hProcess = null;
+        }
+        if(this.hThread) {
+            apiCloseHandle(this.hThread);
+            this.hThread = null;
+        }
+        if(this.hPipeInWrite) {
+            apiCloseHandle(this.hPipeInWrite);
+            this.hPipeInWrite = null;
+        }
+        if(this.hPipeOutRead) {
+            if(apiCancelIoEx) apiCancelIoEx(this.hPipeOutRead, null);
+            apiCloseHandle(this.hPipeOutRead);
+            this.hPipeOutRead = null;
+        }
+    };
+}

@@ -1,0 +1,156 @@
+// DIT DitTerm Protocol: RDP Remote Desktop Profile Builder & Windows Native mstsc.exe Launcher
+// Supports encrypted DPAPI password 51, resolution/fullscreen, clipboard & drive redirection.
+
+import crypt.protectData;
+import fsys;
+import ditterm.store;
+import ditterm.sshSession;
+
+namespace ditterm.rdp;
+
+var shell32 = ::Shell32;
+var apiShellExecuteW = shell32 ? shell32.api("ShellExecuteW", "addr(addr hwnd, ustring verb, ustring file, ustring params, ustring dir, int showCmd)") : null;
+
+var sanitizeName = function(s) {
+    var out = tostring(s : "session");
+    out = ..string.replace(out, '[/\\\\:*?"<>| ]', "_");
+    out = ..string.replace(out, '\r', "_");
+    out = ..string.replace(out, '\n', "_");
+    out = ..string.replace(out, '\0', "_");
+    if(#out == 0 || out == "." || out == "..") out = "session";
+    return out;
+};
+
+var cleanRdpLine = function(s) {
+    var v = tostring(s : "");
+    v = ..string.replace(v, '\r', "");
+    v = ..string.replace(v, '\n', "");
+    v = ..string.replace(v, '\0', "");
+    return ..string.trim(v);
+};
+
+var isValidRdpHost = function(h) {
+    if(!h || #h == 0 || #h > 255) return false;
+    for(i = 1; #h; 1) {
+        var b = h[i] & 0xFF;
+        var ok = (b >= 0x30 && b <= 0x39) // 0-9
+              || (b >= 0x41 && b <= 0x5A) // A-Z
+              || (b >= 0x61 && b <= 0x7A) // a-z
+              || b == 0x2E || b == 0x2D || b == 0x5F || b == 0x3A || b == 0x5B || b == 0x5D; // . - _ : [ ]
+        if(!ok) return false;
+    }
+    return true;
+};
+
+var pruneStaleRdpFiles = function(rdpDir, keepPath) {
+    if(!rdpDir || !..io.exist(rdpDir)) return;
+    ..fsys.enum(rdpDir, "*.rdp", function(dirName, fileName, fullPath) {
+        if(!fileName) return;
+        if(keepPath && ..string.lower(fullPath) == ..string.lower(keepPath)) return;
+        try { ..io.remove(fullPath); } catch(e) {}
+    }, false);
+};
+
+cleanupAll = function() {
+    var rdpDir = ..io.joinpath(..ditterm.store.getDataDir(), "rdp");
+    pruneStaleRdpFiles(rdpDir, null);
+};
+
+buildRdpContent = function(opts) {
+    var o = ..ditterm.sshSession.resolveAuthOptions(opts : {});
+    var host = cleanRdpLine(o.host);
+    if(!isValidRdpHost(host)) {
+        return null, "非法的 RDP 主机地址";
+    }
+    var port = tonumber(o.port) : 3389;
+    if(port < 1 || port > 65535) port = 3389;
+    var user = cleanRdpLine(o.user);
+    var domain = cleanRdpLine(o.domain);
+    var fullscreen = (o.fullscreen === true);
+    var width = tonumber(o.width) : 1440;
+    var height = tonumber(o.height) : 900;
+    var clip = (o.redirectClipboard !== false) ? 1 : 0;
+    var drives = (o.redirectDrives === true) ? "*" : "";
+    var audio = (o.redirectAudio !== false) ? 0 : 2;
+
+    var fullAddr = (port == 3389) ? host : (host ++ ":" ++ tostring(port));
+    var lines = {
+        "full address:s:" ++ fullAddr;
+        "screen mode id:i:" ++ (fullscreen ? "2" : "1");
+        "desktopwidth:i:" ++ tostring(width);
+        "desktopheight:i:" ++ tostring(height);
+        "smart sizing:i:1";
+        "dynamic resolution:i:1";
+        "session bpp:i:32";
+        "compression:i:1";
+        "redirectclipboard:i:" ++ tostring(clip);
+        "audiomode:i:" ++ tostring(audio);
+        "prompt for credentials:i:0";
+        "authentication level:i:2";
+        "negotiate security layer:i:1";
+    };
+
+    if(#user > 0) {
+        var uVal = (#domain > 0) ? (domain ++ '\\' ++ user) : user;
+        ..table.push(lines, "username:s:" ++ uVal);
+    }
+    if(#drives > 0) {
+        ..table.push(lines, "drivestoredirect:s:" ++ drives);
+    }
+    if(o.password && #tostring(o.password) > 0) {
+        // Windows RDP expects UTF-16LE DPAPI-protected hex string for `password 51:b:`
+        var pwUtf16 = ..string.toUtf16(tostring(o.password));
+        var encHex = ..crypt.protectData.encrypt(pwUtf16, "psw", true);
+        if(encHex && #encHex > 0) {
+            ..table.push(lines, "password 51:b:" ++ ..string.upper(encHex));
+        }
+    }
+
+    return ..string.join(lines, '\r\n') ++ '\r\n';
+};
+
+launch = function(opts) {
+    opts = opts : {};
+    var host = cleanRdpLine(opts.host);
+    if(#host == 0) return null, "RDP 主机地址不能为空";
+
+    var content, berr = buildRdpContent(opts);
+    if(!content) return null, berr : "生成 .rdp 配置失败";
+
+    var rdpDir = ..io.joinpath(..ditterm.store.getDataDir(), "rdp");
+    ..io.createDir(rdpDir);
+    if(!opts.dryRun) {
+        // Prune any previous temporary .rdp files before writing a new one
+        pruneStaleRdpFiles(rdpDir, null);
+    }
+    var fname = sanitizeName(opts.name : host) ++ "_" ++ tostring(tonumber(..time())) ++ ".rdp";
+    var rdpPath = ..io.joinpath(rdpDir, fname);
+
+    var okSave = ..string.save(rdpPath, content);
+    if(!okSave) return null, "生成 .rdp 配置文件失败";
+
+    var launched = false;
+    if(!opts.dryRun) {
+        if(apiShellExecuteW) {
+            var res = apiShellExecuteW(0, "open", "mstsc.exe", '"' ++ rdpPath ++ '"', null, 1/*SW_SHOWNORMAL*/);
+            launched = (tonumber(res) > 32);
+        }
+        if(!launched) {
+            return null, "调用 mstsc.exe 启动远程桌面失败";
+        }
+    }
+
+    var recent = ..ditterm.store.recordRecent({
+        id = opts.sessionId : "";
+        name = opts.name : ("RDP: " ++ host);
+        type = "rdp";
+        target = host ++ ":" ++ tostring(tonumber(opts.port) : 3389);
+    });
+
+    return {
+        ok = true;
+        rdpPath = rdpPath;
+        launched = launched;
+        recent = recent;
+    };
+};

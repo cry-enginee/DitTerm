@@ -1,0 +1,734 @@
+// DIT DitTerm Gateway: Embedded Loopback HTTP/1.1 + RFC 6455 WebSocket Server powered by hpsocket.httpServer
+// Uses DIT Proactor AIO (hpsocket) for zero-DLL high-performance HTTP/WS + unified SSH/SFTP event pumping.
+
+import hpsocket.httpServer;
+import JSON;
+import base64;
+import zlib;
+import ditterm.store;
+import ditterm.conpty;
+
+namespace ditterm;
+
+var _hp  = ..hpsocket;
+var _aio = ..aio;
+
+var getMimeType = function(path) {
+    var lower = ..string.lower(tostring(path : ""));
+    if(..string.endsWith(lower, ".html") || ..string.endsWith(lower, ".htm")) return "text/html; charset=utf-8";
+    if(..string.endsWith(lower, ".css")) return "text/css; charset=utf-8";
+    if(..string.endsWith(lower, ".js") || ..string.endsWith(lower, ".mjs")) return "application/javascript; charset=utf-8";
+    if(..string.endsWith(lower, ".json")) return "application/json; charset=utf-8";
+    if(..string.endsWith(lower, ".svg")) return "image/svg+xml";
+    if(..string.endsWith(lower, ".png")) return "image/png";
+    if(..string.endsWith(lower, ".ico")) return "image/x-icon";
+    if(..string.endsWith(lower, ".woff2")) return "font/woff2";
+    if(..string.endsWith(lower, ".woff")) return "font/woff";
+    if(..string.endsWith(lower, ".ttf")) return "font/ttf";
+    return "application/octet-stream";
+};
+
+var RESERVED_WIN_DEV = {
+    con = true; prn = true; aux = true; nul = true;
+    com1 = true; com2 = true; com3 = true; com4 = true; com5 = true; com6 = true; com7 = true; com8 = true; com9 = true;
+    lpt1 = true; lpt2 = true; lpt3 = true; lpt4 = true; lpt5 = true; lpt6 = true; lpt7 = true; lpt8 = true; lpt9 = true;
+};
+
+var timingSafeEqual = function(a, b) {
+    a = tostring(a : "");
+    b = tostring(b : "");
+    if(#a == 0 || #a != #b) return false;
+    var diff = 0;
+    for(i = 1; #a; 1) {
+        diff = diff | ((a[i] & 0xFF) ^ (b[i] & 0xFF));
+    }
+    return diff == 0;
+};
+
+var genSecureToken = function() {
+    if(..crypto && ..crypto.randomBytes) {
+        var rb = ..crypto.randomBytes(32);
+        if(rb && #rb >= 16) {
+            return ..string.lower(..string.hex(rb));
+        }
+    }
+    return ..string.format("%x%x%x", ::Kernel32.GetCurrentProcessId(), ..time.tick(), ..math.random(100000, 999999));
+};
+
+var getUpgradeHeader = function(srv, cid, name) {
+    var lname = ..string.lower(name);
+    if(srv.getHeader) {
+        var v = srv.getHeader(cid, name);
+        if(v !== null) return v;
+        v = srv.getHeader(cid, lname);
+        if(v !== null) return v;
+    }
+    if(srv.getHeaders) {
+        var hdrs = srv.getHeaders(cid);
+        if(..type(hdrs) == "table") {
+            for(k, v in hdrs) {
+                if(..string.lower(tostring(k)) == lname) return v;
+            }
+        }
+    }
+    return null;
+};
+
+var isAllowedOrigin = function(origin, port) {
+    if(!origin || #origin == 0) return true; // non-browser clients (e.g. CLI/tests) omit Origin
+    var expected = ..string.format("http://127.0.0.1:%d", port);
+    return ..string.lower(..string.trim(tostring(origin))) == expected;
+};
+
+var openExternalUrl = function(url) {
+    url = ..string.trim(tostring(url : ""));
+    var lower = ..string.lower(url);
+    if(!(..string.startsWith(lower, "http://") || ..string.startsWith(lower, "https://"))) {
+        return false, "仅允许打开 http:// 或 https:// 链接";
+    }
+    if(..string.indexOf(url, '\r') !== null || ..string.indexOf(url, '\n') !== null || ..string.indexOf(url, '\0') !== null) {
+        return false, "链接包含非法控制字符";
+    }
+    var shell32 = ::Shell32;
+    var apiShellExecuteW = shell32 ? shell32.api("ShellExecuteW", "addr(addr hwnd, ustring verb, ustring file, ustring params, ustring dir, int showCmd)") : null;
+    if(!apiShellExecuteW) return false, "ShellExecuteW 不可用";
+    var res = apiShellExecuteW(0, "open", url, null, null, 1/*SW_SHOWNORMAL*/);
+    return (tonumber(res) > 32), null;
+};
+
+var sanitizeRelPath = function(urlPath) {
+    var p = tostring(urlPath : "/");
+    var q = ..string.indexOf(p, "?");
+    if(q) p = ..string.slice(p, 1, q - 1);
+    if(..string.indexOf(p, '\0') !== null || ..string.indexOf(p, ":") !== null) return null;
+    if(p == "" || p == "/") return "index.html";
+    p = ..string.replace(p, "\\", "/");
+    if(..string.indexOf(p, "..") !== null) return null;
+    if(..string.startsWith(p, "//")) return null;
+    if(p[1] == '/'#) p = ..string.slice(p, 2);
+    if(#p == 0) return "index.html";
+    for seg in ..string.gmatch(p, "[^/]+") {
+        if(seg == "." || seg == "..") return null;
+        var dot = ..string.indexOf(seg, ".");
+        var stem = ..string.lower(dot ? ..string.slice(seg, 1, dot - 1) : seg);
+        if(RESERVED_WIN_DEV[stem]) return null;
+    }
+    return p;
+};
+
+var extractQueryParam = function(queryStr, key) {
+    if(!queryStr || #queryStr == 0) return null;
+    var prefix = key ++ "=";
+    for part in ..string.gmatch(queryStr, "[^&]+") {
+        if(..string.startsWith(part, prefix)) {
+            return ..string.slice(part, #prefix + 1);
+        }
+    }
+    return null;
+};
+
+var sanitizeFileName = function(name) {
+    var s = tostring(name : "terminal.log");
+    s = ..string.replace(s, '[/\\\\:*?"<>|]', "_");
+    s = ..string.trim(s);
+    if(#s == 0) s = "terminal.log";
+    return s;
+};
+
+class gateway {
+    ctor(opts) {
+        opts = opts : {};
+        this.rootDir = opts.rootDir : ..io.fullpath(".");
+        this.webDir = opts.webDir : ..io.joinpath(this.rootDir, "web");
+        this.preferDiskWeb = !!opts.preferDiskWeb;
+        this.token = (opts.token && #tostring(opts.token) > 0) ? tostring(opts.token) : genSecureToken();
+        this.onShutdownRequest = opts.onShutdownRequest;
+        this.version = "1.0.0";
+
+        ..ditterm.store.init(this.rootDir);
+
+        this.httpSrv = ..hpsocket.httpServer({
+            maxHeaderBytes = 65536;
+            maxBodyBytes = 32 * 1024 * 1024;
+        });
+        this.wsClients = {};  // connId -> true
+        this.rpcQueue = {};   // FIFO queue of { cid, req } drained on main thread outside AIO fiber
+        this.terms = {};      // termId -> { id, kind, pty/ssh/stream, ownerCid, ... }
+        this.sftps = {};      // sftpId -> { ... }
+        this.ftps = {};       // ftpId -> { ... }
+        this.extraHandlers = {}; // pluggable RPC method map
+        this.tickHooks = {};     // additional per-tick callbacks
+        this.cleanupHooks = {};  // additional shutdown cleanup callbacks
+        this.disconnectHooks = {}; // per-client disconnect cleanup callbacks
+        this.port = 0;
+        this.handlersBound = false;
+        this.pumping = false;
+
+        this.cachedShells = ..ditterm.conpty.detectShells();
+        this.cachedWsl = ..ditterm.conpty.listWslDistros();
+    };
+
+    registerHandler = function(methodName, fn) {
+        this.extraHandlers[methodName] = fn;
+    };
+
+    addTickHook = function(fn) {
+        if(fn) ..table.push(this.tickHooks, fn);
+    };
+
+    addCleanupHook = function(fn) {
+        if(fn) ..table.push(this.cleanupHooks, fn);
+    };
+
+    addDisconnectHook = function(fn) {
+        if(fn) ..table.push(this.disconnectHooks, fn);
+    };
+
+    _bindHandlers = function() {
+        var gw = this;
+
+        // 1. Static HTTP & REST endpoints via hpsocket.httpServer
+        this.httpSrv.onRequest = function(srv, cid, req) {
+            var path = req.path : "/";
+            if(path == "/api/health") {
+                srv.sendJson(cid, {
+                    ok = true;
+                    engine = "hpsocket";
+                    version = gw.version;
+                    port = gw.port;
+                });
+                return _hp.HR_OK;
+            }
+            if(path == "/api/shutdown") {
+                var origin = (req.headers) ? req.headers["origin"] : null;
+                if(!isAllowedOrigin(origin, gw.port)) {
+                    srv.sendResponse(cid, "Forbidden Origin", null, 403, "Forbidden");
+                    return _hp.HR_OK;
+                }
+                var tok = extractQueryParam(req.query, "token");
+                if(!timingSafeEqual(tok, gw.token)) {
+                    srv.sendResponse(cid, "Forbidden", null, 403, "Forbidden");
+                    return _hp.HR_OK;
+                }
+                srv.sendJson(cid, { ok = true });
+                if(gw.onShutdownRequest) gw.onShutdownRequest();
+                return _hp.HR_OK;
+            }
+
+            var rel = sanitizeRelPath(path);
+            if(!rel) {
+                srv.sendResponse(cid, "Forbidden", null, 403, "Forbidden");
+                return _hp.HR_OK;
+            }
+
+            var content = null;
+            if(..global.dittermReadWebAsset && !gw.preferDiskWeb) {
+                // Packaged single-file mode: load strictly from signed/embedded VFS to prevent disk web/ hijacking
+                content = ..global.dittermReadWebAsset(rel);
+            } else {
+                var webBase = ..string.trimright(..io.fullpath(gw.webDir), '\\');
+                var relWin = ..string.replace(rel, "/", '\\');
+                var fullPath = ..io.fullpath(..io.joinpath(webBase, relWin));
+                var baseLower = ..string.lower(webBase);
+                var fullLower = ..string.lower(fullPath);
+                if(..string.startsWith(fullLower, baseLower ++ '\\') && ..io.exist(fullPath)) {
+                    content = ..string.load(fullPath);
+                } elseif(..global.dittermReadWebAsset) {
+                    content = ..global.dittermReadWebAsset(rel);
+                }
+            }
+            if(content === null) {
+                srv.sendResponse(cid, "Not Found", null, 404, "Not Found");
+                return _hp.HR_OK;
+            }
+            srv.sendResponse(cid, content, {
+                ["Content-Type"] = getMimeType(rel);
+                ["Cache-Control"] = "no-cache";
+                ["X-Content-Type-Options"] = "nosniff";
+                ["Referrer-Policy"] = "no-referrer";
+                ["X-Frame-Options"] = "DENY";
+            }, 200, "OK");
+            return _hp.HR_OK;
+        };
+
+        // 2. Token + Origin gated RFC 6455 WebSocket upgrade
+        this.httpSrv.onUpgrade = function(srv, cid, upgType) {
+            var origin = getUpgradeHeader(srv, cid, "Origin");
+            if(!isAllowedOrigin(origin, gw.port)) {
+                srv.sendResponse(cid, "Forbidden Origin", null, 403, "Forbidden");
+                return _hp.HR_ERROR;
+            }
+            var q = srv.getQuery(cid);
+            var tok = extractQueryParam(q, "token");
+            if(!timingSafeEqual(tok, gw.token)) {
+                srv.sendResponse(cid, "Forbidden", null, 403, "Forbidden");
+                return _hp.HR_ERROR;
+            }
+            srv.sendWsSwitchingProtocols(cid);
+            gw.wsClients[cid] = true;
+            return _hp.HR_OK;
+        };
+
+        // 3. WebSocket incoming message -> enqueue to main thread RPC queue
+        this.httpSrv.onWsMessage = function(srv, cid, data, opCode) {
+            if(!data || #data == 0) return _hp.HR_OK;
+            var req = ..JSON.tryParse(tostring(data));
+            if(..type(req) == "table") {
+                ..table.push(gw.rpcQueue, { cid = cid; req = req });
+            }
+            return _hp.HR_OK;
+        };
+
+        this.httpSrv.onClose = function(srv, cid) {
+            var wasWs = gw.wsClients[cid];
+            gw.wsClients[cid] = null;
+            if(wasWs) {
+                // Reclaim orphaned terminals owned by the disconnected WebSocket client
+                var orphanTerms = {};
+                for(tid, t in gw.terms) {
+                    if(t && t.ownerCid == cid) ..table.push(orphanTerms, tid);
+                }
+                for(i = 1; #orphanTerms; 1) {
+                    gw.closeTerm(orphanTerms[i]);
+                }
+                for(i = 1; #gw.disconnectHooks; 1) {
+                    var hook = gw.disconnectHooks[i];
+                    if(hook) try { hook(gw, cid); } catch(e) {}
+                }
+            }
+            return _hp.HR_OK;
+        };
+    };
+
+    sendJson = function(cid, obj) {
+        if(!cid || !this.wsClients[cid]) return false;
+        var text = ..JSON.stringify(obj);
+        return this.httpSrv.sendWsMessage(cid, text, 1, true);
+    };
+
+    broadcastJson = function(obj) {
+        var text = ..JSON.stringify(obj);
+        return this.httpSrv.broadcastWs(text, 1);
+    };
+
+    replyOk = function(cid, reqId, data) {
+        if(reqId === null) return;
+        this.sendJson(cid, {
+            type = "rpc.res";
+            reqId = reqId;
+            ok = true;
+            data = data;
+        });
+    };
+
+    replyErr = function(cid, reqId, errMsg) {
+        if(reqId === null) return;
+        var msg = tostring(errMsg : "");
+        if(#msg == 0) msg = "operation failed";
+        this.sendJson(cid, {
+            type = "rpc.res";
+            reqId = reqId;
+            ok = false;
+            error = msg;
+        });
+    };
+
+    pushToOwner = function(ownerCid, obj) {
+        if(ownerCid && this.wsClients[ownerCid]) {
+            this.sendJson(ownerCid, obj);
+        } else {
+            this.broadcastJson(obj);
+        }
+    };
+
+    _handleRpc = function(cid, req) {
+        var method = req.method : req.type;
+        var reqId = req.reqId;
+        var p = (..type(req.params) == "table") ? req.params : req;
+
+        // Fast-path terminal input
+        if(method == "term.input") {
+            var t = this.terms[p.termId];
+            if(!t) return;
+            var payload = p.b64 ? ..base64.decode(p.b64) : tostring(p.data : "");
+            if(#payload == 0) return;
+            if(t.kind == "ssh" && t.ssh) {
+                t.ssh.write(payload);
+            } elseif(t.stream) {
+                t.stream.write(payload);
+            } elseif(t.pty) {
+                t.pty.write(payload);
+            }
+            return;
+        }
+
+        if(method == "term.resize") {
+            var t = this.terms[p.termId];
+            if(t) {
+                if(t.kind == "ssh" && t.ssh) t.ssh.resize(p.cols, p.rows);
+                elseif(t.stream && t.stream.resize) t.stream.resize(p.cols, p.rows);
+                elseif(t.pty) t.pty.resize(p.cols, p.rows);
+            }
+            this.replyOk(cid, reqId, { ok = true });
+            return;
+        }
+
+        // Pluggable handlers (Phase 2+: ssh.*, sftp.*, vault.*, keygen.*, import.*)
+        var extFn = this.extraHandlers[method];
+        if(extFn) {
+            var okCall, resOrErr = call(extFn, this, cid, reqId, p);
+            if(!okCall) {
+                this.replyErr(cid, reqId, tostring(resOrErr));
+            }
+            return;
+        }
+
+        if(method == "app.bootstrap") {
+            var vaultStatus = null;
+            if(this.extraHandlers["vault.statusSync"]) {
+                vaultStatus = this.extraHandlers["vault.statusSync"](this);
+            }
+            this.replyOk(cid, reqId, {
+                version = this.version;
+                engine = "hpsocket";
+                platform = "windows-x64";
+                settings = ..ditterm.store.loadSettings();
+                sessionsDoc = ..ditterm.store.loadSessionsDoc();
+                shells = this.cachedShells;
+                wslDistros = this.cachedWsl;
+                vault = vaultStatus;
+            });
+            return;
+        }
+
+        if(method == "settings.save") {
+            var updated, err = ..ditterm.store.saveSettings(p.settings : p);
+            if(!updated) return this.replyErr(cid, reqId, err);
+            this.replyOk(cid, reqId, { settings = updated });
+            return;
+        }
+
+        if(method == "folder.create") {
+            var folder, doc = ..ditterm.store.createFolder(p.name, p.parentId);
+            this.replyOk(cid, reqId, { folder = folder; sessionsDoc = doc });
+            return;
+        }
+
+        if(method == "folder.rename") {
+            var folder, doc = ..ditterm.store.renameFolder(p.id, p.name);
+            if(!folder) return this.replyErr(cid, reqId, doc);
+            this.replyOk(cid, reqId, { folder = folder; sessionsDoc = doc });
+            return;
+        }
+
+        if(method == "folder.delete") {
+            var ok, doc = ..ditterm.store.deleteFolder(p.id);
+            if(!ok) return this.replyErr(cid, reqId, doc);
+            this.replyOk(cid, reqId, { ok = true; sessionsDoc = doc });
+            return;
+        }
+
+        if(method == "session.upsert") {
+            var item, doc = ..ditterm.store.upsertSession(p.session : p);
+            if(!item) return this.replyErr(cid, reqId, doc);
+            this.replyOk(cid, reqId, { session = item; sessionsDoc = doc });
+            return;
+        }
+
+        if(method == "session.delete") {
+            var ok, doc = ..ditterm.store.deleteSession(p.id);
+            if(!ok) return this.replyErr(cid, reqId, doc);
+            this.replyOk(cid, reqId, { ok = true; sessionsDoc = doc });
+            return;
+        }
+
+        if(method == "wsl.refresh") {
+            this.cachedWsl = ..ditterm.conpty.listWslDistros();
+            this.replyOk(cid, reqId, { wslDistros = this.cachedWsl });
+            return;
+        }
+
+        if(method == "term.open") {
+            var termId = p.termId : ..ditterm.store.newId("term");
+            if(this.terms[termId]) {
+                this.closeTerm(termId);
+            }
+            var ttype = ..string.lower(tostring(p.type : "local"));
+            if(ttype == "ssh") {
+                if(this.extraHandlers["ssh.open"]) {
+                    var okSsh, errSsh = call(this.extraHandlers["ssh.open"], this, cid, reqId, p);
+                    if(!okSsh) this.replyErr(cid, reqId, tostring(errSsh));
+                    return;
+                }
+                return this.replyErr(cid, reqId, "SSH module not loaded");
+            }
+            if(ttype == "telnet" || ttype == "raw") {
+                if(this.extraHandlers["telnet.open"]) {
+                    var okT, errT = call(this.extraHandlers["telnet.open"], this, cid, reqId, p);
+                    if(!okT) this.replyErr(cid, reqId, tostring(errT));
+                    return;
+                }
+                return this.replyErr(cid, reqId, "Telnet module not loaded");
+            }
+            if(ttype == "serial") {
+                if(this.extraHandlers["serial.open"]) {
+                    var okS, errS = call(this.extraHandlers["serial.open"], this, cid, reqId, p);
+                    if(!okS) this.replyErr(cid, reqId, tostring(errS));
+                    return;
+                }
+                return this.replyErr(cid, reqId, "Serial module not loaded");
+            }
+            if(ttype != "local" && ttype != "wsl") {
+                return this.replyErr(cid, reqId, "Protocol '" ++ ttype ++ "' will be enabled in upcoming phases");
+            }
+            var shellName = (ttype == "wsl") ? "wsl" : (p.shell : "powershell");
+            var pty = ..ditterm.conpty.session({
+                shell = shellName;
+                distro = p.distro;
+                command = p.command;
+                cwd = p.cwd;
+                cols = p.cols : 100;
+                rows = p.rows : 30;
+            });
+            var ok, err = pty.start();
+            if(!ok) {
+                return this.replyErr(cid, reqId, err);
+            }
+            this.terms[termId] = {
+                id = termId;
+                kind = ttype;
+                pty = pty;
+                ownerCid = cid;
+                startedAt = tonumber(..time());
+            };
+            var recent = ..ditterm.store.recordRecent({
+                id = p.sessionId : "";
+                name = p.name : shellName;
+                type = ttype;
+                target = (ttype == "wsl") ? (p.distro : "WSL") : shellName;
+            });
+            this.replyOk(cid, reqId, {
+                termId = termId;
+                pid = pty.pid;
+                cmdLine = pty.cmdLine;
+                recent = recent;
+            });
+            return;
+        }
+
+        if(method == "term.close") {
+            this.closeTerm(p.termId);
+            this.replyOk(cid, reqId, { ok = true; termId = p.termId });
+            return;
+        }
+
+        if(method == "log.save") {
+            var logsDir = ..io.joinpath(..ditterm.store.getDataDir(), "logs");
+            ..io.createDir(logsDir);
+            var fname = sanitizeFileName(p.fileName : ("session_" ++ tostring(tonumber(..time())) ++ ".log"));
+            var outPath = ..io.joinpath(logsDir, fname);
+            var ok = ..string.save(outPath, tostring(p.content : ""));
+            if(!ok) return this.replyErr(cid, reqId, "Failed to write log file");
+            this.replyOk(cid, reqId, { path = outPath; fileName = fname });
+            return;
+        }
+
+        if(method == "shell.openExternal") {
+            var ok, err = openExternalUrl(p.url);
+            if(!ok) return this.replyErr(cid, reqId, err : "打开外部链接失败");
+            this.replyOk(cid, reqId, { ok = true });
+            return;
+        }
+
+        this.replyErr(cid, reqId, "Unknown method: " ++ tostring(method));
+    };
+
+    closeTerm = function(termId) {
+        var t = this.terms[termId];
+        if(t) {
+            this.terms[termId] = null;
+            try {
+                if(t.ssh) t.ssh.close();
+                if(t.stream) t.stream.close();
+                if(t.pty) t.pty.close();
+            } catch(e) {}
+        }
+        // Cascade-close associated SFTP / FTP / SSH Monitor bound to this termId
+        if(this.sftps && this.sftps[termId]) {
+            var sf = this.sftps[termId];
+            this.sftps[termId] = null;
+            try { if(sf.close) sf.close(); } catch(e) {}
+        }
+        if(this.ftps && this.ftps[termId]) {
+            var f = this.ftps[termId];
+            this.ftps[termId] = null;
+            try { if(f.close) f.close(); } catch(e) {}
+        }
+        if(this.monitors && this.monitors[termId]) {
+            var m = this.monitors[termId];
+            this.monitors[termId] = null;
+            try { if(m.close) m.close(); } catch(e) {}
+        }
+    };
+
+    _pumpTerms = function() {
+        var deadIds = {};
+        var nowTick = ..time.tick();
+
+        for(termId, t in this.terms) {
+            if(!t) continue;
+            if(t.kind == "ssh" && t.ssh) {
+                var data, closed, exitCode = t.ssh.pollData(nowTick);
+                if(data && #data > 0) {
+                    this.pushToOwner(t.ownerCid, {
+                        type = "term.data";
+                        termId = termId;
+                        b64 = ..base64.encode(data, 0);
+                    });
+                }
+                if(closed) {
+                    t.exitCode = exitCode : 0;
+                    ..table.push(deadIds, termId);
+                }
+                continue;
+            }
+            if(t.stream) {
+                var data, closed, exitCode = t.stream.pollData(nowTick);
+                if(data && #data > 0) {
+                    this.pushToOwner(t.ownerCid, {
+                        type = "term.data";
+                        termId = termId;
+                        b64 = ..base64.encode(data, 0);
+                    });
+                }
+                if(closed) {
+                    t.exitCode = exitCode : 0;
+                    ..table.push(deadIds, termId);
+                }
+                continue;
+            }
+
+            if(!t.pty) continue;
+            var totalRead = 0;
+            var chunks = {};
+            while(totalRead < 65536) {
+                var data, err = t.pty.readAvailable(16384);
+                if(data === null) {
+                    ..table.push(deadIds, termId);
+                    break;
+                }
+                if(#data == 0) break;
+                ..table.push(chunks, data);
+                totalRead += #data;
+            }
+            if(#chunks > 0) {
+                var joined = (#chunks == 1) ? chunks[1] : ..string.join(chunks, "");
+                this.pushToOwner(t.ownerCid, {
+                    type = "term.data";
+                    termId = termId;
+                    b64 = ..base64.encode(joined, 0);
+                });
+            } elseif(!t.pty.isAlive()) {
+                ..table.push(deadIds, termId);
+            }
+        }
+
+        for(i = 1; #deadIds; 1) {
+            var id = deadIds[i];
+            var t = this.terms[id];
+            if(!t) continue;
+            var exitCode = (t.exitCode !== null) ? t.exitCode : (t.pty ? t.pty.getExitCode() : 0);
+            var ownerCid = t.ownerCid;
+            this.closeTerm(id);
+            this.pushToOwner(ownerCid, {
+                type = "term.exit";
+                termId = id;
+                exitCode = exitCode;
+            });
+        }
+    };
+
+    // Main loop tick: non-blocking AIO poll + RPC dispatch + ConPTY/SSH streaming
+    tick = function() {
+        if(this.pumping) return;
+        this.pumping = true;
+        try {
+            // 1. Pump Proactor AIO (hpsocket HTTP/WS + SSH tcpPullClient sockets)
+            _aio.poll(0);
+
+            // 2. Drain queued WebSocket RPC requests on main thread (safe for nested AIO ops)
+            var guard = 0;
+            while(#this.rpcQueue > 0 && guard < 32) {
+                var item = ..table.remove(this.rpcQueue, 1);
+                if(item) this._handleRpc(item.cid, item.req);
+                guard += 1;
+            }
+
+            // 3. Pump active terminal outputs (ConPTY + SSH + Telnet/Raw + Serial)
+            this._pumpTerms();
+
+            // 4. Optional Phase 4+ background pumps (SSH tunnels, VNC clients, etc.)
+            if(this.onAfterTick) this.onAfterTick(this);
+            for(i = 1; #this.tickHooks; 1) {
+                var hook = this.tickHooks[i];
+                if(hook) hook(this);
+            }
+        } catch(e) {
+            ..io.print("[DitTerm tick error]", tostring(e));
+        }
+        this.pumping = false;
+    };
+
+    start = function(bindPort) {
+        if(!this.handlersBound) {
+            this.handlersBound = true;
+            this._bindHandlers();
+        }
+        var ok = this.httpSrv.start("127.0.0.1", bindPort : 0, 128);
+        if(!ok) {
+            var ec, desc = this.httpSrv.lasterr();
+            return false, "hpsocket.httpServer failed: " ++ tostring(desc : ec);
+        }
+        var ip, port = this.httpSrv.getListenAddress();
+        this.port = port;
+        return true, this.port;
+    };
+
+    getUrl = function() {
+        return ..string.format("http://127.0.0.1:%d/?token=%s", this.port, this.token);
+    };
+
+    stop = function() {
+        var ids = {};
+        for(id, _ in this.terms) ..table.push(ids, id);
+        for(i = 1; #ids; 1) this.closeTerm(ids[i]);
+
+        var sids = {};
+        for(id, _ in this.sftps) ..table.push(sids, id);
+        for(i = 1; #sids; 1) {
+            var s = this.sftps[sids[i]];
+            this.sftps[sids[i]] = null;
+            try { if(s && s.close) s.close(); } catch(e) {}
+        }
+
+        var fids = {};
+        for(id, _ in this.ftps) ..table.push(fids, id);
+        for(i = 1; #fids; 1) {
+            var f = this.ftps[fids[i]];
+            this.ftps[fids[i]] = null;
+            try { if(f && f.close) f.close(); } catch(e) {}
+        }
+
+        if(this.onStopCleanup) {
+            try { this.onStopCleanup(this); } catch(e) {}
+        }
+        for(i = 1; #this.cleanupHooks; 1) {
+            var hook = this.cleanupHooks[i];
+            if(hook) try { hook(this); } catch(e) {}
+        }
+
+        try {
+            if(this.httpSrv) this.httpSrv.stop();
+        } catch(e) {}
+    };
+}

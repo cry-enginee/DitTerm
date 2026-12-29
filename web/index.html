@@ -1,0 +1,1239 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://127.0.0.1:* http://127.0.0.1:*;" />
+  <title>DitTerm — All-in-One Terminal</title>
+  <link rel="stylesheet" href="/vendor/xterm.css" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top MobaXterm-style Ribbon / Toolbar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btnToggleSidebar" class="icon-btn" title="切换侧边栏 (Ctrl+B)">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/>
+          </svg>
+        </button>
+        <div class="brand">
+          <span class="brand-logo">&gt;_</span>
+          <span class="brand-name">DitTerm</span>
+        </div>
+        <div class="toolbar-sep"></div>
+        <button id="btnNewSession" class="tb-btn tb-primary" title="新建会话 (Ctrl+N)">
+          <span class="tb-ic">＋</span><span>Session</span>
+        </button>
+        <button id="btnQuickLocal" class="tb-btn" title="快速打开本地终端 (Ctrl+T)">
+          <span class="tb-ic">&gt;_</span><span>Local</span>
+        </button>
+        <button id="btnVault" class="tb-btn" title="凭据保险库与主密码">
+          <span id="vaultLockIcon" class="tb-ic">🔓</span><span>Vault</span>
+        </button>
+        <button id="btnKeyGen" class="tb-btn" title="SSH 密钥生成器 (MobaKeyGen)">
+          <span class="tb-ic">🔑</span><span>KeyGen</span>
+        </button>
+        <button id="btnImportExport" class="tb-btn" title="导入/导出会话 (.mxtsessions / ssh config / JSON)">
+          <span class="tb-ic">⇄</span><span>Import</span>
+        </button>
+        <button id="btnSearchTerm" class="tb-btn" title="在终端内搜索 (Ctrl+Shift+F)">
+          <span class="tb-ic">🔍</span><span>Find</span>
+        </button>
+        <div class="toolbar-sep"></div>
+        <div class="split-group" id="splitLayoutGroup" title="分屏视图模式">
+          <button class="split-btn active" data-split="1" title="单屏">▢</button>
+          <button class="split-btn" data-split="2h" title="左右 2 分屏">◫</button>
+          <button class="split-btn" data-split="2v" title="上下 2 分屏">⬓</button>
+          <button class="split-btn" data-split="4" title="4 宫格分屏">⊞</button>
+        </div>
+        <button id="btnMultiExec" class="tb-btn" title="MultiExec：多终端同步广播输入">
+          <span class="tb-ic">⚡</span><span>MultiExec</span>
+        </button>
+        <button id="btnHighlight" class="tb-btn" title="终端输出语法高亮（右键配置规则）">
+          <span class="tb-ic">🎨</span><span>Highlight</span>
+        </button>
+        <div class="toolbar-sep"></div>
+        <button id="btnTunnels" class="tb-btn" title="SSH 隧道与端口转发 (-L / -R / -D)">
+          <span class="tb-ic">🚇</span><span>Tunnels</span>
+        </button>
+        <button id="btnMacrosSidebar" class="tb-btn" title="宏录制、命令片段与 DIT 多语言脚本">
+          <span class="tb-ic">⚡</span><span>Macros</span>
+        </button>
+        <button id="btnToolbox" class="tb-btn" title="内置网络工具箱 (Ping/Tracert/DNS/扫描/Diff/编解码)">
+          <span class="tb-ic">🧰</span><span>Tools</span>
+        </button>
+        <button id="btnFileShare" class="tb-btn" title="内置临时 HTTP/WebDAV 文件共享服务">
+          <span class="tb-ic">📡</span><span>Share</span>
+        </button>
+        <div class="dropdown-wrap">
+          <button id="btnExportMenu" class="tb-btn" title="导出终端日志">
+            <span class="tb-ic">⬇</span><span>Log</span>
+          </button>
+          <div id="exportDropdown" class="dropdown-menu hidden">
+            <button data-export="log">导出为 .log (保存至 data/logs)</button>
+            <button data-export="txt">下载纯文本 .txt</button>
+            <button data-export="html">下载带样式 .html</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Quick Connect Bar -->
+      <div class="topbar-center">
+        <div class="quick-connect">
+          <span class="qc-label">Quick</span>
+          <input id="quickConnectInput" type="text" placeholder="ssh user@host / telnet host:23 / raw host:80 / serial COM3 / rdp host / cmd..." autocomplete="off" />
+          <button id="btnQuickConnectGo" class="qc-go" title="连接">↵</button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <select id="themeQuickSelect" class="tb-select" title="快速切换终端主题"></select>
+        <button id="btnSettings" class="tb-btn" title="全局与终端设置">
+          <span class="tb-ic">⚙</span><span>Settings</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workbench Body -->
+    <div class="workbench">
+      <!-- Left Collapsible Sidebar (Dual Mode: Sessions / SFTP) -->
+      <aside id="sidebar" class="sidebar">
+        <div class="sidebar-mode-tabs">
+          <button id="sideTabSessions" class="side-mode-btn active" data-side-mode="sessions">📋 Sessions</button>
+          <button id="sideTabSftp" class="side-mode-btn" data-side-mode="sftp">📂 SFTP <span id="sftpBadge" class="mini-dot hidden"></span></button>
+          <button id="sideTabMacros" class="side-mode-btn" data-side-mode="macros">⚡ Macros</button>
+        </div>
+
+        <!-- Panel A: Sessions Tree -->
+        <div id="sidePanelSessions" class="side-panel">
+          <div class="sidebar-header">
+            <span class="sidebar-title">SESSIONS</span>
+            <div class="sidebar-actions">
+              <button id="btnAddFolder" class="mini-btn" title="新建文件夹">📁+</button>
+              <button id="btnAddSessionSide" class="mini-btn" title="新建会话">＋</button>
+            </div>
+          </div>
+          <div class="sidebar-search">
+            <input id="sessionFilterInput" type="text" placeholder="过滤会话 / 文件夹 / 主机..." autocomplete="off" />
+          </div>
+
+          <div class="sidebar-scroll">
+            <div id="sessionTree" class="session-tree"></div>
+
+            <div class="sidebar-section">
+              <div class="section-head">
+                <span>WSL DISTRIBUTIONS</span>
+                <button id="btnRefreshWsl" class="mini-btn" title="重新探测 WSL">↻</button>
+              </div>
+              <div id="wslList" class="compact-list"></div>
+            </div>
+
+            <div class="sidebar-section">
+              <div class="section-head"><span>RECENT</span></div>
+              <div id="recentList" class="compact-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Panel B: Linked SFTP File Browser (MobaXterm Signature Sidebar) -->
+        <div id="sidePanelSftp" class="side-panel hidden">
+          <div class="sftp-top">
+            <div class="sftp-conn-row">
+              <span id="sftpHostLabel" class="sftp-host-label">未连接 SSH/SFTP</span>
+              <button id="btnSftpConnect" class="mini-btn" title="连接/重连当前 SSH 标签的 SFTP">⚡</button>
+            </div>
+            <div class="sftp-path-bar">
+              <button id="btnSftpUp" class="mini-btn" title="上级目录">↑</button>
+              <button id="btnSftpHome" class="mini-btn" title="主目录">🏠</button>
+              <input id="sftpPathInput" type="text" placeholder="/home" />
+              <button id="btnSftpRefresh" class="mini-btn" title="刷新目录">↻</button>
+            </div>
+            <div class="sftp-toolbar">
+              <button id="btnSftpUpload" class="mini-btn" title="上传本地文件">⬆ 上传</button>
+              <button id="btnSftpNewDir" class="mini-btn" title="新建目录">📁+</button>
+              <button id="btnSftpNewFile" class="mini-btn" title="新建并编辑远程文件">📄+</button>
+              <label class="sftp-chk" title="显示以 . 开头的隐藏文件"><input id="chkSftpHidden" type="checkbox" /> .*</label>
+              <label class="sftp-chk" title="Follow Terminal Folder (目录跟随)"><input id="chkSftpFollow" type="checkbox" checked /> Follow</label>
+            </div>
+          </div>
+
+          <div id="sftpDropZone" class="sftp-list-wrap">
+            <div id="sftpFileList" class="sftp-file-list">
+              <div class="compact-empty" style="padding:18px 12px;">
+                打开任意 SSH 会话后将自动联动 SFTP 文件浏览器，或点击上方 ⚡ 连接。<br/><br/>
+                支持拖拽本地文件到此上传，双击远程文件在线编辑。
+              </div>
+            </div>
+          </div>
+
+          <!-- Transfer Progress Queue -->
+          <div id="sftpTransferBox" class="sftp-transfers hidden">
+            <div class="sftp-xfer-head">
+              <span>TRANSFERS</span>
+              <button id="btnClearXfers" class="mini-btn" title="清除已完成记录">✕</button>
+            </div>
+            <div id="sftpTransferList" class="sftp-xfer-list"></div>
+          </div>
+        </div>
+
+        <!-- Panel C: Macros, Command Snippets & DIT Automation Scripts -->
+        <div id="sidePanelMacros" class="side-panel hidden">
+          <div class="sftp-top">
+            <div class="sftp-conn-row">
+              <span class="sidebar-title">MACRO RECORDER</span>
+              <div style="display:flex;gap:4px;">
+                <button id="btnMacroRecord" class="mini-btn" title="开始/停止录制当前终端输入">● 录制</button>
+                <button id="btnOpenScriptRunner" class="mini-btn" title="打开 DIT 多语言脚本工作台">▶ DIT 脚本</button>
+              </div>
+            </div>
+            <div id="macroRecBanner" class="macro-rec-banner hidden">
+              <span id="macroRecSteps">● 录制中 (0 步)</span>
+              <button id="btnMacroStopSave" class="mini-btn">停止保存</button>
+            </div>
+          </div>
+
+          <div class="sidebar-scroll">
+            <div class="sidebar-section" style="margin-top:0;border-top:none;">
+              <div class="section-head">
+                <span>SAVED MACROS</span>
+              </div>
+              <div id="macroList" class="compact-list"></div>
+            </div>
+
+            <div class="sidebar-section">
+              <div class="section-head">
+                <span>COMMAND SNIPPETS</span>
+                <button id="btnAddSnippet" class="mini-btn" title="新增命令片段">＋</button>
+              </div>
+              <div id="snippetList" class="compact-list"></div>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <div id="sidebarResizer" class="resizer"></div>
+
+      <!-- Right Workspace: Tabs + Search Bar + Terminal Views -->
+      <main class="workspace">
+        <div class="tabbar">
+          <div id="tabList" class="tab-list"></div>
+          <button id="btnTabAdd" class="tab-add-btn" title="新建本地终端标签页 (Ctrl+T)">＋</button>
+        </div>
+
+        <!-- MultiExec Broadcast Control Bar -->
+        <div id="multiExecBar" class="multiexec-bar hidden">
+          <div class="me-head">
+            <span class="me-badge">⚡ MULTI-EXEC ACTIVE</span>
+            <div id="meTargetList" class="me-targets"></div>
+          </div>
+          <div class="me-input-row">
+            <input id="meBroadcastInput" type="text" placeholder="在此输入命令回车批量广播至所有勾选终端（或直接在任意勾选终端内敲击键盘同步输入）..." autocomplete="off" />
+            <button id="btnMeSendAll" class="btn-primary" style="height:26px;padding:0 10px;">广播回车</button>
+            <button id="btnMeSelectAll" class="mini-btn">全选</button>
+            <button id="btnMeExit" class="btn-secondary" style="height:26px;padding:0 10px;">退出 MultiExec</button>
+          </div>
+        </div>
+
+        <div id="termSearchBar" class="term-search hidden">
+          <input id="termSearchInput" type="text" placeholder="搜索终端输出..." />
+          <label class="search-opt" title="区分大小写"><input id="chkSearchCase" type="checkbox" /> Aa</label>
+          <label class="search-opt" title="正则表达式"><input id="chkSearchRegex" type="checkbox" /> .*</label>
+          <button id="btnSearchPrev" class="mini-btn" title="上一个 (Shift+Enter)">▲</button>
+          <button id="btnSearchNext" class="mini-btn" title="下一个 (Enter)">▼</button>
+          <button id="btnSearchClose" class="mini-btn" title="关闭 (Esc)">✕</button>
+        </div>
+
+        <div id="viewport" class="viewport">
+          <div id="homeView" class="home-view">
+            <div class="home-hero">
+              <div class="home-logo">&gt;_ DitTerm</div>
+              <p class="home-sub">基于 DIT 2.0 + hpsocket Proactor AIO 构建的类 MobaXterm 全能终端与远程运维工作台</p>
+            </div>
+            <div class="home-grid">
+              <div class="home-card">
+                <h3>快速启动终端</h3>
+                <div id="homeShellCards" class="quick-cards"></div>
+              </div>
+              <div class="home-card">
+                <h3>最近使用</h3>
+                <div id="homeRecentList" class="home-recent"></div>
+              </div>
+              <div class="home-card">
+                <h3>快捷键与 Phase 2 特性</h3>
+                <ul class="tips-list">
+                  <li><kbd>Ctrl+T</kbd> 新建本地 ConPTY 终端 / <kbd>Ctrl+N</kbd> 新建 SSH/Local 会话</li>
+                  <li><b>SSH-2 + 联动 SFTP</b>：打开 SSH 自动连接 SFTP 侧边栏，支持拖拽上传与目录跟随</li>
+                  <li><b>远程在线编辑器</b>：SFTP 中双击远程文件编辑，<kbd>Ctrl+S</kbd> 自动回传保存</li>
+                  <li><b>Vault &amp; KeyGen</b>：DPAPI / AES-256-GCM 主密码加密凭据 + Ed25519 密钥生成</li>
+                  <li><b>导入兼容</b>：支持 OpenSSH <code>~/.ssh/config</code> 与 MobaXterm <code>.mxtsessions</code></li>
+                </ul>
+              </div>
+            </div>
+          </div>
+          <div id="termHost" class="term-host"></div>
+        </div>
+      </main>
+    </div>
+
+    <!-- Remote Host Live Telemetry Bar (F7.1) -->
+    <div id="remoteMonitorBar" class="monitor-bar hidden">
+      <div class="mon-item"><b>🖥 <span id="monHost">-</span></b></div>
+      <div class="mon-item">
+        <span>CPU</span>
+        <div class="mon-meter"><div id="monCpuBar" class="mon-fill" style="width:0%"></div></div>
+        <span id="monCpuText">-</span>
+      </div>
+      <div class="mon-item">
+        <span>MEM</span>
+        <div class="mon-meter"><div id="monMemBar" class="mon-fill" style="width:0%"></div></div>
+        <span id="monMemText">-</span>
+      </div>
+      <div class="mon-item"><span>DISK /</span> <b id="monDiskText">-</b></div>
+      <div class="mon-item"><span>NET</span> <b id="monNetText">↓0 ↑0 KB/s</b></div>
+      <div class="mon-item"><span>LOAD</span> <b id="monLoadText">-</b></div>
+      <button id="btnMonRefreshNow" class="mini-btn" title="立即采样">↻</button>
+      <button id="btnMonClose" class="mini-btn" title="关闭监控栏">✕</button>
+    </div>
+
+    <!-- Bottom Status Bar -->
+    <footer class="statusbar">
+      <div class="sb-left">
+        <span id="sbConnDot" class="dot dot-warn"></span>
+        <span id="sbConnText">Connecting...</span>
+        <span class="sb-sep">|</span>
+        <span id="sbSessionInfo">Home</span>
+      </div>
+      <div class="sb-right">
+        <button id="btnToggleMonitor" class="mini-btn hidden" title="开关 SSH 远程主机实时监控栏">📊 Monitor</button>
+        <span id="sbEngine">hpsocket</span>
+        <span class="sb-sep">|</span>
+        <span id="sbTermDims">-</span>
+        <span class="sb-sep">|</span>
+        <span id="sbFontSize">14px</span>
+        <span class="sb-sep">|</span>
+        <span id="sbThemeName">MobaXterm Dark</span>
+        <span class="sb-sep">|</span>
+        <span id="sbVersion">DitTerm v1.0.0</span>
+      </div>
+    </footer>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <div id="contextMenu" class="context-menu hidden"></div>
+
+  <!-- Modal: New / Edit Session (Local, WSL, SSH, SFTP) -->
+  <div id="sessionModal" class="modal-backdrop hidden">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h3 id="sessionModalTitle">新建会话 (Session Settings)</h3>
+        <button class="modal-close" data-close-modal="sessionModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="proto-strip" id="protoStrip">
+          <button class="proto-pill active" data-proto="local">💻 Local</button>
+          <button class="proto-pill" data-proto="ssh">🔐 SSH</button>
+          <button class="proto-pill" data-proto="sftp">📂 SFTP</button>
+          <button class="proto-pill" data-proto="telnet">📡 Telnet</button>
+          <button class="proto-pill" data-proto="raw">🔌 Raw TCP</button>
+          <button class="proto-pill" data-proto="serial">📟 Serial</button>
+          <button class="proto-pill" data-proto="ftp">📦 FTP</button>
+          <button class="proto-pill" data-proto="rdp">🖥 RDP</button>
+          <button class="proto-pill" data-proto="vnc">🖵 VNC</button>
+          <button class="proto-pill" data-proto="wsl">🐧 WSL</button>
+        </div>
+
+        <input type="hidden" id="sessEditId" />
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label>会话名称</label>
+            <input id="sessName" type="text" placeholder="例如：生产环境 Web-01" />
+          </div>
+          <div class="form-row">
+            <label>所属文件夹</label>
+            <select id="sessFolder"></select>
+          </div>
+        </div>
+
+        <!-- Local Shell Fields -->
+        <div id="localFields">
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label>Shell 类型</label>
+              <select id="sessShell">
+                <option value="powershell">Windows PowerShell</option>
+                <option value="pwsh">PowerShell 7 (pwsh)</option>
+                <option value="cmd">Command Prompt (CMD)</option>
+                <option value="gitbash">Git Bash</option>
+                <option value="custom">自定义命令</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>起始目录 (可选)</label>
+              <input id="sessCwd" type="text" placeholder="留空使用默认目录" />
+            </div>
+          </div>
+          <div class="form-row" id="customCmdRow" style="display:none;margin-top:8px;">
+            <label>自定义启动命令</label>
+            <input id="sessCommand" type="text" placeholder="例如：python.exe" />
+          </div>
+        </div>
+
+        <!-- WSL Fields -->
+        <div id="wslFields" style="display:none;">
+          <div class="form-row">
+            <label>WSL 发行版</label>
+            <input id="sessWslDistro" type="text" list="wslDatalist" placeholder="留空使用默认发行版" />
+            <datalist id="wslDatalist"></datalist>
+          </div>
+        </div>
+
+        <!-- SSH / SFTP Fields -->
+        <div id="sshFields" style="display:none;">
+          <div class="form-grid-3">
+            <div class="form-row" style="grid-column: span 2;">
+              <label>远程主机 (Host / IP)</label>
+              <input id="sessSshHost" type="text" placeholder="例如：192.168.1.100 或 server.example.com" />
+            </div>
+            <div class="form-row">
+              <label>端口 (Port)</label>
+              <input id="sessSshPort" type="number" value="22" min="1" max="65535" />
+            </div>
+          </div>
+          <div class="form-grid-2" style="margin-top:8px;">
+            <div class="form-row">
+              <label>用户名 (Username)</label>
+              <input id="sessSshUser" type="text" value="root" placeholder="root / ubuntu" />
+            </div>
+            <div class="form-row">
+              <label>凭据库引用 (Vault Credential)</label>
+              <select id="sessSshCred"><option value="">(不使用凭据库，手动填写)</option></select>
+            </div>
+          </div>
+          <div class="form-grid-2" style="margin-top:8px;">
+            <div class="form-row">
+              <label>密码 (Password，留空可仅用私钥/Vault)</label>
+              <input id="sessSshPassword" type="password" placeholder="临时密码（建议存至 Vault）" />
+            </div>
+            <div class="form-row">
+              <label>私钥文件 (Private Key)</label>
+              <div class="input-with-btn">
+                <input id="sessSshKeyFile" type="text" placeholder="留空或选择 OpenSSH 私钥..." />
+                <button type="button" id="btnBrowseKey" class="btn-secondary" style="height:32px;padding:0 10px;">浏览</button>
+              </div>
+            </div>
+          </div>
+          <div class="form-grid-2" style="margin-top:8px;">
+            <div class="form-row">
+              <label>私钥口令 (Passphrase，可选)</label>
+              <input id="sessSshPassphrase" type="password" placeholder="若私钥加密则填写" />
+            </div>
+            <div class="form-row">
+              <label>SOCKS5 代理 (可选)</label>
+              <input id="sessSshProxy" type="text" placeholder="socks5://127.0.0.1:1080" />
+            </div>
+          </div>
+          <div class="form-grid-2" style="margin-top:8px;">
+            <div class="form-row">
+              <label>登录后自动执行命令 (可选)</label>
+              <input id="sessSshStartup" type="text" placeholder="例如：cd /var/log && ls -la" />
+            </div>
+            <div class="form-row">
+              <label>KeepAlive 心跳间隔 (秒)</label>
+              <input id="sessSshKeepAlive" type="number" value="30" min="0" max="600" />
+            </div>
+          </div>
+          <div class="check-group" style="margin-top:8px;">
+            <label><input id="sessAutoSftp" type="checkbox" checked /> 登录 SSH 后自动联动打开 SFTP 文件侧边栏</label>
+          </div>
+        </div>
+
+        <!-- Telnet / Raw TCP Fields -->
+        <div id="telnetFields" style="display:none;">
+          <div class="form-grid-3">
+            <div class="form-row" style="grid-column: span 2;">
+              <label>目标主机 (Host / IP)</label>
+              <input id="sessTelnetHost" type="text" placeholder="例如：192.168.1.1 或 127.0.0.1" />
+            </div>
+            <div class="form-row">
+              <label>端口 (Port)</label>
+              <input id="sessTelnetPort" type="number" value="23" min="1" max="65535" />
+            </div>
+          </div>
+          <div class="form-row" style="margin-top:8px;">
+            <label>SOCKS5 代理 (可选)</label>
+            <input id="sessTelnetProxy" type="text" placeholder="socks5://127.0.0.1:1080" />
+          </div>
+        </div>
+
+        <!-- Serial COM Fields -->
+        <div id="serialFields" style="display:none;">
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label>串口设备 (COM Port)</label>
+              <div class="input-with-btn">
+                <input id="sessSerialPort" type="text" list="comPortDatalist" value="COM1" placeholder="COM1 / COM3..." />
+                <datalist id="comPortDatalist"></datalist>
+                <button type="button" id="btnRefreshComPorts" class="btn-secondary" style="height:32px;padding:0 10px;">扫描</button>
+              </div>
+            </div>
+            <div class="form-row">
+              <label>波特率 (Baud Rate)</label>
+              <select id="sessSerialBaud">
+                <option value="9600">9600</option>
+                <option value="19200">19200</option>
+                <option value="38400">38400</option>
+                <option value="57600">57600</option>
+                <option value="115200" selected>115200</option>
+                <option value="230400">230400</option>
+                <option value="460800">460800</option>
+                <option value="921600">921600</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-grid-3" style="margin-top:8px;">
+            <div class="form-row">
+              <label>数据位</label>
+              <select id="sessSerialDataBits">
+                <option value="8" selected>8</option>
+                <option value="7">7</option>
+                <option value="6">6</option>
+                <option value="5">5</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>校验位 (Parity)</label>
+              <select id="sessSerialParity">
+                <option value="none" selected>None</option>
+                <option value="even">Even</option>
+                <option value="odd">Odd</option>
+                <option value="mark">Mark</option>
+                <option value="space">Space</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>停止位 (Stop Bits)</label>
+              <select id="sessSerialStopBits">
+                <option value="1" selected>1</option>
+                <option value="1.5">1.5</option>
+                <option value="2">2</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row" style="margin-top:8px;">
+            <label>流控 (Flow Control)</label>
+            <select id="sessSerialFlow">
+              <option value="none" selected>None</option>
+              <option value="rtscts">RTS/CTS (硬件流控)</option>
+              <option value="xonxoff">XON/XOFF (软件流控)</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- FTP Fields -->
+        <div id="ftpFields" style="display:none;">
+          <div class="form-grid-3">
+            <div class="form-row" style="grid-column: span 2;">
+              <label>FTP 主机 (Host)</label>
+              <input id="sessFtpHost" type="text" placeholder="ftp.example.com" />
+            </div>
+            <div class="form-row">
+              <label>端口 (Port)</label>
+              <input id="sessFtpPort" type="number" value="21" min="1" max="65535" />
+            </div>
+          </div>
+          <div class="form-grid-2" style="margin-top:8px;">
+            <div class="form-row">
+              <label>用户名</label>
+              <input id="sessFtpUser" type="text" value="anonymous" />
+            </div>
+            <div class="form-row">
+              <label>密码 (或留空匿名)</label>
+              <input id="sessFtpPassword" type="password" placeholder="FTP 密码" />
+            </div>
+          </div>
+          <div class="check-group" style="margin-top:8px;">
+            <label><input id="sessFtpPassive" type="checkbox" checked /> 被动模式 (PASV，推荐)</label>
+          </div>
+        </div>
+
+        <!-- RDP Fields -->
+        <div id="rdpFields" style="display:none;">
+          <div class="form-grid-3">
+            <div class="form-row" style="grid-column: span 2;">
+              <label>远程桌面主机 (Host / IP)</label>
+              <input id="sessRdpHost" type="text" placeholder="192.168.1.50" />
+            </div>
+            <div class="form-row">
+              <label>端口 (Port)</label>
+              <input id="sessRdpPort" type="number" value="3389" min="1" max="65535" />
+            </div>
+          </div>
+          <div class="form-grid-2" style="margin-top:8px;">
+            <div class="form-row">
+              <label>用户名 (Username)</label>
+              <input id="sessRdpUser" type="text" value="Administrator" />
+            </div>
+            <div class="form-row">
+              <label>域 (Domain，可选)</label>
+              <input id="sessRdpDomain" type="text" placeholder="WORKGROUP" />
+            </div>
+          </div>
+          <div class="form-grid-2" style="margin-top:8px;">
+            <div class="form-row">
+              <label>密码 (DPAPI 加密写入 .rdp)</label>
+              <input id="sessRdpPassword" type="password" placeholder="可选" />
+            </div>
+            <div class="form-row">
+              <label>分辨率</label>
+              <select id="sessRdpRes">
+                <option value="1440x900" selected>1440 × 900</option>
+                <option value="1920x1080">1920 × 1080</option>
+                <option value="1280x720">1280 × 720</option>
+                <option value="fullscreen">全屏 (Fullscreen)</option>
+              </select>
+            </div>
+          </div>
+          <div class="check-group" style="margin-top:8px;">
+            <label><input id="sessRdpClipboard" type="checkbox" checked /> 共享剪贴板</label>
+            <label><input id="sessRdpDrives" type="checkbox" /> 映射本地磁盘驱动器</label>
+          </div>
+        </div>
+
+        <!-- VNC Fields -->
+        <div id="vncFields" style="display:none;">
+          <div class="form-grid-3">
+            <div class="form-row" style="grid-column: span 2;">
+              <label>VNC 主机 (Host / IP)</label>
+              <input id="sessVncHost" type="text" placeholder="192.168.1.60" />
+            </div>
+            <div class="form-row">
+              <label>端口 (Port，默认 5900)</label>
+              <input id="sessVncPort" type="number" value="5900" min="1" max="65535" />
+            </div>
+          </div>
+          <div class="form-grid-2" style="margin-top:8px;">
+            <div class="form-row">
+              <label>VNC 密码 (可选)</label>
+              <input id="sessVncPassword" type="password" placeholder="若服务器无密码可留空" />
+            </div>
+            <div class="form-row">
+              <label>从凭据库选择 (Vault)</label>
+              <select id="sessVncCred">
+                <option value="">-- 不使用 Vault 凭据 --</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-grid-2" style="margin-top:8px;align-items:end;">
+            <div class="form-row">
+              <label>SOCKS5 代理隧道 (可选)</label>
+              <input id="sessVncProxy" type="text" placeholder="127.0.0.1:1080" />
+            </div>
+            <div class="check-group">
+              <label><input id="sessVncViewOnly" type="checkbox" /> 只读观察模式 (View Only)</label>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label>标识颜色</label>
+          <div class="color-swatches" id="sessColorSwatches">
+            <button type="button" class="swatch active" data-color="#3b82f6" style="background:#3b82f6"></button>
+            <button type="button" class="swatch" data-color="#22c55e" style="background:#22c55e"></button>
+            <button type="button" class="swatch" data-color="#f59e0b" style="background:#f59e0b"></button>
+            <button type="button" class="swatch" data-color="#ef4444" style="background:#ef4444"></button>
+            <button type="button" class="swatch" data-color="#a855f7" style="background:#a855f7"></button>
+            <button type="button" class="swatch" data-color="#06b6d4" style="background:#06b6d4"></button>
+            <button type="button" class="swatch" data-color="#64748b" style="background:#64748b"></button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" data-close-modal="sessionModal">取消</button>
+        <button id="btnSessSaveOnly" class="btn-secondary">仅保存</button>
+        <button id="btnSessSaveConnect" class="btn-primary">保存并连接</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Global Settings -->
+  <div id="settingsModal" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3>终端与外观设置 (Settings)</h3>
+        <button class="modal-close" data-close-modal="settingsModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <label>配色主题</label>
+          <select id="setTheme"></select>
+        </div>
+        <div class="form-row">
+          <label>终端字体</label>
+          <input id="setFontFamily" type="text" />
+        </div>
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label>字号 (px)</label>
+            <input id="setFontSize" type="number" min="10" max="28" step="1" />
+          </div>
+          <div class="form-row">
+            <label>行高</label>
+            <input id="setLineHeight" type="number" min="1.0" max="2.0" step="0.05" />
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label>光标样式</label>
+            <select id="setCursorStyle">
+              <option value="block">Block (方块)</option>
+              <option value="bar">Bar (竖线)</option>
+              <option value="underline">Underline (下划线)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>滚动缓冲行数</label>
+            <input id="setScrollback" type="number" min="500" max="50000" step="500" />
+          </div>
+        </div>
+        <div class="form-row">
+          <label>默认快速本地 Shell</label>
+          <select id="setDefaultShell">
+            <option value="powershell">Windows PowerShell</option>
+            <option value="pwsh">PowerShell 7 (pwsh)</option>
+            <option value="cmd">Command Prompt (CMD)</option>
+            <option value="gitbash">Git Bash</option>
+          </select>
+        </div>
+        <div class="check-group">
+          <label><input id="setCursorBlink" type="checkbox" /> 光标闪烁</label>
+          <label><input id="setCopyOnSelect" type="checkbox" /> 选中文本自动复制 (MobaXterm 风格)</label>
+          <label><input id="setRightClickPaste" type="checkbox" /> 右键单击直接粘贴剪贴板</label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" data-close-modal="settingsModal">取消</button>
+        <button id="btnSaveSettings" class="btn-primary">应用并保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Known Hosts TOFU / MITM Confirm -->
+  <div id="hostKeyModal" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="hostKeyModalTitle">主机指纹确认 (Known Hosts)</h3>
+        <button class="modal-close" data-close-modal="hostKeyModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="hostKeyBanner" class="alert-box"></div>
+        <div class="kv-box">
+          <div><span>主机：</span><b id="hkHost"></b></div>
+          <div><span>密钥类型：</span><b id="hkType"></b></div>
+          <div><span>SHA-256 指纹：</span><code id="hkFp"></code></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btnHkCancel" class="btn-secondary">取消连接</button>
+        <button id="btnHkOnce" class="btn-secondary">仅本次信任</button>
+        <button id="btnHkTrust" class="btn-primary">信任并保存至 known_hosts</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Remote Text Editor (MobaTextEditor) -->
+  <div id="remoteEditorModal" class="modal-backdrop hidden">
+    <div class="modal-dialog modal-xl">
+      <div class="modal-header">
+        <div class="editor-title-wrap">
+          <h3 id="edTitle">Remote Editor</h3>
+          <span id="edDirtyBadge" class="badge-warn hidden">● 未保存</span>
+          <span id="edMeta" class="text-muted"></span>
+        </div>
+        <div class="editor-head-actions">
+          <select id="edEol" class="tb-select" title="换行符格式">
+            <option value="LF">LF (Unix)</option>
+            <option value="CRLF">CRLF (Windows)</option>
+          </select>
+          <button id="btnEdFindToggle" class="tb-btn">🔍 查找替换</button>
+          <button id="btnEdSave" class="btn-primary" style="height:28px;">💾 保存 (Ctrl+S)</button>
+          <button class="modal-close" id="btnEdClose">✕</button>
+        </div>
+      </div>
+      <div id="edFindBar" class="ed-find-bar hidden">
+        <input id="edFindInput" type="text" placeholder="查找内容..." />
+        <input id="edReplaceInput" type="text" placeholder="替换为..." />
+        <button id="btnEdFindNext" class="btn-secondary" style="height:26px;">查找下一个</button>
+        <button id="btnEdReplaceOne" class="btn-secondary" style="height:26px;">替换</button>
+        <button id="btnEdReplaceAll" class="btn-secondary" style="height:26px;">全部替换</button>
+      </div>
+      <div class="editor-body">
+        <pre id="edGutter" class="ed-gutter">1</pre>
+        <textarea id="edTextarea" class="ed-textarea" spellcheck="false"></textarea>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Credential Vault & Master Password -->
+  <div id="vaultModal" class="modal-backdrop hidden">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h3>🔐 凭据保险库与主密码保护 (Credential Vault)</h3>
+        <button class="modal-close" data-close-modal="vaultModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="vaultStatusBanner" class="alert-box"></div>
+
+        <!-- Unlock Box (when locked) -->
+        <div id="vaultUnlockBox" class="vault-box hidden">
+          <div class="form-row">
+            <label>输入主密码解锁保险库</label>
+            <div class="input-with-btn">
+              <input id="vaultUnlockPass" type="password" placeholder="Master Password" />
+              <button id="btnVaultUnlock" class="btn-primary" style="height:32px;">解锁</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Unlocked Controls -->
+        <div id="vaultUnlockedArea">
+          <div class="vault-master-row">
+            <button id="btnVaultSetMaster" class="btn-secondary">设置/修改主密码 (AES-256-GCM)</button>
+            <button id="btnVaultLockNow" class="btn-secondary hidden">立即锁定</button>
+            <button id="btnVaultDisableMaster" class="btn-secondary hidden">切回 Windows DPAPI</button>
+          </div>
+
+          <div class="vault-add-form">
+            <div class="form-grid-3">
+              <input id="vCredName" type="text" placeholder="凭据名称 (如 Prod Root)" />
+              <input id="vCredUser" type="text" placeholder="用户名 (可选)" />
+              <select id="vCredKind">
+                <option value="password">登录密码</option>
+                <option value="passphrase">私钥口令</option>
+              </select>
+            </div>
+            <div class="input-with-btn" style="margin-top:6px;">
+              <input id="vCredSecret" type="password" placeholder="输入密码 / 私钥口令" />
+              <button id="btnVaultAddCred" class="btn-primary" style="height:32px;">保存凭据</button>
+            </div>
+          </div>
+
+          <div id="vaultCredList" class="vault-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: SSH KeyGen (MobaKeyGen) -->
+  <div id="keygenModal" class="modal-backdrop hidden">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h3>🔑 SSH 密钥生成器与管理器 (Ed25519 OpenSSH v1)</h3>
+        <button class="modal-close" data-close-modal="keygenModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid-3">
+          <div class="form-row">
+            <label>密钥文件名</label>
+            <input id="kgName" type="text" value="id_ed25519_ditterm" />
+          </div>
+          <div class="form-row">
+            <label>注释 (Comment)</label>
+            <input id="kgComment" type="text" value="user@ditterm" />
+          </div>
+          <div class="form-row">
+            <label>私钥保护口令 (可选)</label>
+            <input id="kgPassphrase" type="password" placeholder="留空不加密" />
+          </div>
+        </div>
+        <div style="display:flex;justify-content:flex-end;">
+          <button id="btnKgGenerate" class="btn-primary">⚡ 生成 Ed25519 密钥对并保存</button>
+        </div>
+
+        <div id="kgResultBox" class="vault-box hidden">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <b id="kgResFp"></b>
+            <button id="btnKgCopyPub" class="btn-secondary" style="height:26px;">复制公钥 (.pub)</button>
+          </div>
+          <textarea id="kgResPub" rows="3" readonly class="code-textarea"></textarea>
+        </div>
+
+        <div>
+          <div class="section-head" style="padding-left:0;"><span>已检测到的私钥 (data/keys &amp; ~/.ssh)</span></div>
+          <div id="kgKeyList" class="vault-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Import / Export Sessions -->
+  <div id="importModal" class="modal-backdrop hidden">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h3>⇄ 会话导入与导出 (JSON / ~/.ssh/config / .mxtsessions)</h3>
+        <button class="modal-close" data-close-modal="importModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="proto-strip" id="impTabStrip">
+          <button class="proto-pill active" data-imp-tab="sshconfig">OpenSSH ~/.ssh/config</button>
+          <button class="proto-pill" data-imp-tab="moba">MobaXterm .mxtsessions</button>
+          <button class="proto-pill" data-imp-tab="json">DitTerm JSON 备份/恢复</button>
+        </div>
+        <div id="impHint" class="text-muted" style="font-size:12px;">
+          留空直接点击导入将自动读取本机 <code>~/.ssh/config</code>，也可直接粘贴配置或选择文件。
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <input type="file" id="impFileInput" style="font-size:12px;" />
+          <button id="btnImpExportJson" class="btn-secondary hidden">⬇ 导出当前所有会话为 JSON</button>
+        </div>
+        <textarea id="impTextArea" rows="9" class="code-textarea" placeholder="在此粘贴配置内容或通过上方选择文件..."></textarea>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" data-close-modal="importModal">关闭</button>
+        <button id="btnImpRun" class="btn-primary">开始导入</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Syntax Highlighting Rules -->
+  <div id="highlightModal" class="modal-backdrop hidden">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h3>🎨 终端语法高亮规则 (Syntax Highlighting)</h3>
+        <button class="modal-close" data-close-modal="highlightModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="check-group">
+          <label><input id="chkHlEnabled" type="checkbox" checked /> 启用终端输出实时语法着色（安全跳过已有 ANSI 转义码）</label>
+        </div>
+        <div class="vault-add-form">
+          <div class="form-grid-3">
+            <input id="hlRuleName" type="text" placeholder="规则名 (如 MySQL)" />
+            <input id="hlRulePattern" type="text" placeholder="正则表达式 (如 \\bERR\\w*\\b)" />
+            <select id="hlRuleColor">
+              <option value="31;1">亮红加粗</option>
+              <option value="33;1">亮黄加粗</option>
+              <option value="32;1">亮绿加粗</option>
+              <option value="36">青色 (Cyan)</option>
+              <option value="35;1">洋红 (Magenta)</option>
+              <option value="34;4">蓝色下划线</option>
+              <option value="90">暗灰 (Dim)</option>
+            </select>
+          </div>
+          <div style="display:flex;justify-content:flex-end;margin-top:6px;">
+            <button id="btnHlAddRule" class="btn-primary" style="height:28px;">＋ 添加规则</button>
+          </div>
+        </div>
+        <div id="hlRuleList" class="vault-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="btnHlReset" class="btn-secondary">恢复默认规则</button>
+        <button class="btn-primary" data-close-modal="highlightModal">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: SSH Tunnel Manager (-L / -R / -D) -->
+  <div id="tunnelModal" class="modal-backdrop hidden">
+    <div class="modal-dialog modal-xl" style="height:auto;max-height:88vh;">
+      <div class="modal-header">
+        <h3>🚇 SSH 隧道与端口转发 (MobaSSHTunnel: -L / -R / -D)</h3>
+        <button class="modal-close" data-close-modal="tunnelModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="tunnel-topo" id="tunnelTopoBox">
+          <div class="topo-node" id="topoLeft">💻 Local<br/><code>127.0.0.1:8080</code></div>
+          <div class="topo-arrow" id="topoArrow1">───▶</div>
+          <div class="topo-node topo-ssh" id="topoMid">🔐 SSH Server<br/><code>user@host:22</code></div>
+          <div class="topo-arrow" id="topoArrow2">───▶</div>
+          <div class="topo-node" id="topoRight">🎯 Target<br/><code>127.0.0.1:80</code></div>
+        </div>
+
+        <div class="vault-add-form">
+          <input type="hidden" id="tunEditId" />
+          <div class="form-grid-3">
+            <div class="form-row">
+              <label>隧道名称</label>
+              <input id="tunName" type="text" placeholder="如：生产 MySQL 转发" />
+            </div>
+            <div class="form-row">
+              <label>转发模式</label>
+              <select id="tunMode">
+                <option value="local">本地端口转发 (-L)</option>
+                <option value="remote">远程端口转发 (-R)</option>
+                <option value="dynamic">动态 SOCKS5 代理 (-D)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>SSH 服务器 (Host:Port)</label>
+              <input id="tunSshHost" type="text" placeholder="192.168.1.100:22" />
+            </div>
+          </div>
+          <div class="form-grid-3" style="margin-top:8px;">
+            <div class="form-row">
+              <label>SSH 用户名</label>
+              <input id="tunSshUser" type="text" value="root" />
+            </div>
+            <div class="form-row">
+              <label>Vault 凭据 / 私钥路径</label>
+              <select id="tunSshCred"><option value="">(手动输入密码或默认密钥)</option></select>
+            </div>
+            <div class="form-row">
+              <label>SSH 密码 (启动时临时传入)</label>
+              <input id="tunSshPass" type="password" placeholder="可选" />
+            </div>
+          </div>
+          <div class="form-grid-3" style="margin-top:8px;">
+            <div class="form-row">
+              <label id="tunBindLabel">本地绑定 (IP:Port)</label>
+              <input id="tunBind" type="text" value="127.0.0.1:13306" />
+            </div>
+            <div class="form-row" id="tunTargetWrap">
+              <label id="tunTargetLabel">远端目标 (Host:Port)</label>
+              <input id="tunTarget" type="text" value="127.0.0.1:3306" />
+            </div>
+            <div class="form-row" style="justify-content:flex-end;">
+              <button id="btnTunSave" class="btn-primary" style="margin-top:auto;">＋ 保存隧道规则</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="tunnelList" class="vault-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: DIT Multi-Language Automation Script Workbench -->
+  <div id="scriptModal" class="modal-backdrop hidden">
+    <div class="modal-dialog modal-xl">
+      <div class="modal-header">
+        <h3>⚡ DIT 多语言自动化脚本台 (aardio / Lua 5.5 / JS / PHP 8 / Teal)</h3>
+        <button class="modal-close" data-close-modal="scriptModal">✕</button>
+      </div>
+      <div class="modal-body" style="flex:1;min-height:0;">
+        <div class="form-grid-3">
+          <div class="form-row">
+            <label>已保存脚本</label>
+            <select id="scrSelect"></select>
+          </div>
+          <div class="form-row">
+            <label>脚本名称</label>
+            <input id="scrName" type="text" placeholder="脚本标题" />
+          </div>
+          <div class="form-row">
+            <label>DIT 语言引擎</label>
+            <select id="scrLang">
+              <option value="aardio">aardio (原生全库)</option>
+              <option value="lua">Lua 5.5</option>
+              <option value="js">JavaScript (DIT JS)</option>
+              <option value="php">PHP 8</option>
+              <option value="teal">Teal (静态类型 Lua)</option>
+            </select>
+          </div>
+        </div>
+        <textarea id="scrCode" class="code-textarea" style="flex:1;min-height:200px;resize:none;" spellcheck="false"></textarea>
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <div style="display:flex;gap:6px;">
+            <button id="btnScrNew" class="btn-secondary">新建</button>
+            <button id="btnScrSave" class="btn-secondary">保存脚本</button>
+            <button id="btnScrDelete" class="btn-secondary">删除</button>
+          </div>
+          <button id="btnScrRun" class="btn-primary">▶ 运行脚本 (同 VM 执行)</button>
+        </div>
+        <pre id="scrOutput" class="tool-output" style="height:150px;"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Built-In Network & Ops Toolbox -->
+  <div id="toolsModal" class="modal-backdrop hidden">
+    <div class="modal-dialog modal-xl">
+      <div class="modal-header">
+        <h3>🧰 网络与运维工具箱 (Network &amp; Ops Toolbox)</h3>
+        <button class="modal-close" data-close-modal="toolsModal">✕</button>
+      </div>
+      <div class="modal-body" style="flex:1;min-height:0;">
+        <div class="proto-strip" id="toolTabStrip">
+          <button class="proto-pill active" data-tool-tab="ping">📶 Ping / Tracert</button>
+          <button class="proto-pill" data-tool-tab="dns">🌐 DNS (Do53/DoT/DoH)</button>
+          <button class="proto-pill" data-tool-tab="scan">🔍 端口与网段扫描</button>
+          <button class="proto-pill" data-tool-tab="localnet">🖧 本机网卡与端口</button>
+          <button class="proto-pill" data-tool-tab="diff">⇄ 文本/文件 Diff</button>
+          <button class="proto-pill" data-tool-tab="crypto">🔐 哈希 / 编解码 / 密码</button>
+        </div>
+
+        <!-- Tab 1: Ping / Tracert -->
+        <div id="toolPane_ping" class="tool-pane">
+          <div class="input-with-btn">
+            <input id="tlPingHost" type="text" placeholder="输入域名或 IP（如 223.5.5.5 或 127.0.0.1）" value="127.0.0.1" />
+            <input id="tlPingCount" type="number" value="4" min="0" max="100" title="发送次数（0 表示持续 Ping 直到停止）" style="width:72px;flex:none;" />
+            <select id="tlPingInterval" title="发包间隔" style="width:112px;flex:none;">
+              <option value="1000" selected>间隔 1.0 秒</option>
+              <option value="500">间隔 0.5 秒</option>
+              <option value="2000">间隔 2.0 秒</option>
+              <option value="200">间隔 0.2 秒</option>
+            </select>
+            <button id="btnTlPing" class="btn-primary">▶ Ping</button>
+            <button id="btnTlTracert" class="btn-secondary">Traceroute</button>
+          </div>
+          <div id="tlPingChart" class="ping-chart"></div>
+          <pre id="tlPingOut" class="tool-output" style="flex:1;"></pre>
+        </div>
+
+        <!-- Tab 2: DNS -->
+        <div id="toolPane_dns" class="tool-pane hidden">
+          <div class="form-grid-3">
+            <input id="tlDnsDomain" type="text" placeholder="域名 (如 example.com)" value="example.com" />
+            <select id="tlDnsType">
+              <option value="A">A (IPv4)</option>
+              <option value="AAAA">AAAA (IPv6)</option>
+              <option value="CNAME">CNAME</option>
+              <option value="MX">MX</option>
+              <option value="TXT">TXT</option>
+              <option value="NS">NS</option>
+            </select>
+            <select id="tlDnsServer">
+              <option value="udp://223.5.5.5:53">AliDNS Do53 (223.5.5.5)</option>
+              <option value="udp://1.1.1.1:53">Cloudflare Do53 (1.1.1.1)</option>
+              <option value="tls://dns.alidns.com:853">AliDNS DoT (TLS 853)</option>
+              <option value="https://dns.alidns.com/dns-query">AliDNS DoH (HTTPS)</option>
+            </select>
+          </div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button id="btnTlDns" class="btn-primary">执行 DNS 解析</button>
+          </div>
+          <pre id="tlDnsOut" class="tool-output" style="flex:1;"></pre>
+        </div>
+
+        <!-- Tab 3: Port / CIDR Scanner -->
+        <div id="toolPane_scan" class="tool-pane hidden">
+          <div class="form-grid-3">
+            <input id="tlScanTarget" type="text" placeholder="IP / 域名 / CIDR (如 127.0.0.1 或 192.168.1.0/24)" value="127.0.0.1" />
+            <input id="tlScanPorts" type="text" placeholder="端口或范围 (留空扫描常用端口)" value="21,22,23,80,135,443,445,3306,3389,6379,8080" />
+            <button id="btnTlScan" class="btn-primary">并发扫描开放端口</button>
+          </div>
+          <div id="tlScanSummary" class="text-muted"></div>
+          <div id="tlScanResults" class="vault-list" style="flex:1;max-height:none;"></div>
+        </div>
+
+        <!-- Tab 4: Local Adapters & Ports -->
+        <div id="toolPane_localnet" class="tool-pane hidden">
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button id="btnTlLocalNet" class="btn-primary">刷新本机网卡与监听端口</button>
+            <label class="search-opt"><input id="chkTlListenOnly" type="checkbox" checked /> 仅显示 LISTEN</label>
+            <input id="tlPortFilter" type="text" placeholder="过滤端口 / IP / PID..." style="height:28px;padding:0 8px;background:var(--bg-app);border:1px solid var(--border);color:var(--text);border-radius:5px;" />
+          </div>
+          <pre id="tlLocalNetOut" class="tool-output" style="flex:1;"></pre>
+        </div>
+
+        <!-- Tab 5: Text / File Diff (MobaTextDiff) -->
+        <div id="toolPane_diff" class="tool-pane hidden">
+          <div class="form-grid-2">
+            <div>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                <span class="text-muted">左侧文本 / 文件 A</span>
+                <button id="btnDiffLoadA" class="mini-btn">加载本地文件</button>
+              </div>
+              <textarea id="diffTextA" rows="6" class="code-textarea" placeholder="粘贴原始文本..."></textarea>
+            </div>
+            <div>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                <span class="text-muted">右侧文本 / 文件 B</span>
+                <button id="btnDiffLoadB" class="mini-btn">加载本地文件</button>
+              </div>
+              <textarea id="diffTextB" rows="6" class="code-textarea" placeholder="粘贴对比文本..."></textarea>
+            </div>
+          </div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button id="btnDiffRun" class="btn-primary">对比差异 (Diff)</button>
+          </div>
+          <div id="diffOutput" class="diff-view"></div>
+        </div>
+
+        <!-- Tab 6: Crypto / Codec / Password Gen -->
+        <div id="toolPane_crypto" class="tool-pane hidden">
+          <textarea id="tlCryInput" rows="4" class="code-textarea" placeholder="输入待计算哈希 / Base64 / URL / JSON 格式化的内容..."></textarea>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button id="btnCryHash" class="btn-primary">MD5 / SHA-1 / SHA-256 / SHA-512 / B64</button>
+            <button id="btnCryB64Dec" class="btn-secondary">Base64 解码</button>
+            <button id="btnCryUrl" class="btn-secondary">URL 编解码</button>
+            <button id="btnCryJson" class="btn-secondary">JSON 美化</button>
+            <button id="btnCryGenPass" class="btn-secondary">🎲 生成 20 位强密码</button>
+          </div>
+          <pre id="tlCryOut" class="tool-output" style="flex:1;"></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Built-In HTTP / WebDAV File Share Server (F8.1) -->
+  <div id="shareModal" class="modal-backdrop hidden">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h3>📡 内置临时 HTTP / WebDAV 文件共享服务 (hpsocket)</h3>
+        <button class="modal-close" data-close-modal="shareModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="shareStatusBanner" class="alert-box">共享服务未启动</div>
+        <div class="form-row">
+          <label>共享本地目录</label>
+          <div class="input-with-btn">
+            <input id="shRootDir" type="text" value="" placeholder="请选择要共享的本地文件夹..." />
+            <button id="btnShPickDir" class="btn-secondary" style="height:32px;padding:0 10px;">选择文件夹</button>
+          </div>
+        </div>
+        <div class="form-grid-3">
+          <div class="form-row">
+            <label>监听地址</label>
+            <select id="shBindIp">
+              <option value="0.0.0.0">0.0.0.0 (局域网可访问)</option>
+              <option value="127.0.0.1">127.0.0.1 (仅本机)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>端口 (0 为随机)</label>
+            <input id="shPort" type="number" value="8088" min="0" max="65535" />
+          </div>
+          <div class="form-row">
+            <label>访问模式</label>
+            <select id="shReadOnly">
+              <option value="1">只读下载 (GET/HEAD/PROPFIND)</option>
+              <option value="0">读写 (允许 WebDAV / PUT 上传)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label>Basic Auth 用户名 (可选)</label>
+            <input id="shUser" type="text" placeholder="留空免密" />
+          </div>
+          <div class="form-row">
+            <label>Basic Auth 密码 (可选)</label>
+            <input id="shPass" type="password" placeholder="留空免密" />
+          </div>
+        </div>
+        <div id="shUrlsBox" class="kv-box hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" data-close-modal="shareModal">关闭</button>
+        <button id="btnShStop" class="btn-secondary hidden">停止服务</button>
+        <button id="btnShStart" class="btn-primary">▶ 启动文件共享</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Vendor Offline xterm.js Bundles (Zero CDN) -->
+  <script src="/vendor/xterm.js"></script>
+  <script src="/vendor/addon-fit.js"></script>
+  <script src="/vendor/addon-search.js"></script>
+  <script src="/vendor/addon-web-links.js"></script>
+  <script src="/themes.js"></script>
+  <script src="/app.js"></script>
+  <script src="/phase2.js"></script>
+  <script src="/phase3.js"></script>
+  <script src="/phase4.js"></script>
+  <script src="/phase5.js"></script>
+</body>
+</html>

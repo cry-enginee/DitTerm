@@ -1,0 +1,159 @@
+// DIT DitTerm Remote Host Live Telemetry Monitor (F7.1)
+// Samples remote CPU, Memory, Disk, Network RX/TX rates and Load Avg over a lightweight SSH exec channel.
+
+import ssh;
+import ditterm.sshSession;
+
+namespace ditterm;
+
+// Pure POSIX shell one-liner that prints compact lines without requiring python/jq/sysstat
+var METRICS_CMD = 'sh -c \x27'
+    ++ 'uname -n; '
+    ++ 'cat /proc/loadavg 2>/dev/null || uptime; '
+    ++ 'grep "^cpu " /proc/stat 2>/dev/null || echo "cpu 0 0 0 0 0 0 0"; '
+    ++ 'awk "/MemTotal|MemAvailable|MemFree/{print \\$1, \\$2}" /proc/meminfo 2>/dev/null; '
+    ++ 'df -Pk / 2>/dev/null | tail -n 1; '
+    ++ 'awk "NR>2 && \\$1 !~ /^lo:/{rx+=\\$2; tx+=\\$10} END{printf \\"NET %d %d\\n\\", rx, tx}" /proc/net/dev 2>/dev/null'
+    ++ '\x27';
+
+var parseMetricsOutput = function(raw, prevState) {
+    var lines = ..string.split(..string.trim(tostring(raw : "")), '\n');
+    var hostname = (#lines >= 1) ? ..string.trim(lines[1]) : "remote";
+    var loadLine = (#lines >= 2) ? ..string.trim(lines[2]) : "";
+
+    var load1 = ..string.match(loadLine, "^([0-9%.]+)") : "-";
+
+    var cpuPct = null;
+    var memTotalKb = 0;
+    var memAvailKb = 0;
+    var memFreeKb = 0;
+    var diskTotalKb = 0;
+    var diskUsedKb = 0;
+    var diskPct = "";
+    var netRx = 0;
+    var netTx = 0;
+
+    for(i = 3; #lines; 1) {
+        var ln = ..string.trim(lines[i]);
+        if(..string.startsWith(ln, "cpu ")) {
+            var nums = {};
+            for w in ..string.gmatch(ln, "(\d+)") ..table.push(nums, tonumber(w) : 0);
+            if(#nums >= 4) {
+                var idle = (nums[4] : 0) + (nums[5] : 0);
+                var total = 0;
+                for(j = 1; #nums; 1) total += nums[j];
+                if(prevState && prevState.cpuTotal && total > prevState.cpuTotal) {
+                    var dt = total - prevState.cpuTotal;
+                    var di = idle - prevState.cpuIdle;
+                    cpuPct = ..math.round((dt - di) * 100.0 / dt, 1);
+                } else {
+                    cpuPct = (total > 0) ? ..math.round((total - idle) * 100.0 / total, 1) : 0;
+                }
+                if(prevState) {
+                    prevState.cpuTotal = total;
+                    prevState.cpuIdle = idle;
+                }
+            }
+        } elseif(..string.startsWith(ln, "MemTotal:")) {
+            memTotalKb = tonumber(..string.match(ln, "(\d+)")) : 0;
+        } elseif(..string.startsWith(ln, "MemAvailable:")) {
+            memAvailKb = tonumber(..string.match(ln, "(\d+)")) : 0;
+        } elseif(..string.startsWith(ln, "MemFree:")) {
+            memFreeKb = tonumber(..string.match(ln, "(\d+)")) : 0;
+        } elseif(..string.startsWith(ln, "NET ")) {
+            var rxS, txS = ..string.match(ln, "^NET\s+(\d+)\s+(\d+)");
+            netRx = tonumber(rxS) : 0;
+            netTx = tonumber(txS) : 0;
+        } else {
+            // df -Pk / line: fs 1024-blocks used available cap% mount
+            var tot, used, avail, pct = ..string.match(ln, "\S+\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+[%])");
+            if(tot) {
+                diskTotalKb = tonumber(tot) : 0;
+                diskUsedKb = tonumber(used) : 0;
+                diskPct = pct;
+            }
+        }
+    }
+
+    if(memAvailKb == 0) memAvailKb = memFreeKb;
+    var memUsedMb = ..math.floor((memTotalKb - memAvailKb) / 1024);
+    var memTotalMb = ..math.floor(memTotalKb / 1024);
+    var memPct = (memTotalKb > 0) ? ..math.round((memTotalKb - memAvailKb) * 100.0 / memTotalKb, 1) : 0;
+
+    var nowMs = ..time.tick();
+    var rxRateKbps = 0;
+    var txRateKbps = 0;
+    if(prevState && prevState.netTick && nowMs > prevState.netTick && netRx >= prevState.netRx && netTx >= prevState.netTx) {
+        var dtSec = (nowMs - prevState.netTick) / 1000.0;
+        if(dtSec > 0.1) {
+            rxRateKbps = ..math.round(((netRx - prevState.netRx) / 1024.0) / dtSec, 1);
+            txRateKbps = ..math.round(((netTx - prevState.netTx) / 1024.0) / dtSec, 1);
+        }
+    }
+    if(prevState) {
+        prevState.netTick = nowMs;
+        prevState.netRx = netRx;
+        prevState.netTx = netTx;
+    }
+
+    return {
+        hostname = hostname;
+        load1 = load1;
+        cpuPct = cpuPct : 0;
+        memUsedMb = memUsedMb;
+        memTotalMb = memTotalMb;
+        memPct = memPct;
+        diskUsedGb = ..math.round(diskUsedKb / 1048576.0, 1);
+        diskTotalGb = ..math.round(diskTotalKb / 1048576.0, 1);
+        diskPct = (#diskPct > 0) ? diskPct : "-";
+        rxKbps = rxRateKbps;
+        txKbps = txRateKbps;
+        ts = tonumber(..time());
+    };
+};
+
+class sshMonitor {
+    ctor(cfg) {
+        this.cfg = ..ditterm.sshSession.resolveAuthOptions(cfg : {});
+        this.client = null;
+        this.prev = {};
+    };
+
+    ensureConnected = function() {
+        if(this.client && this.client.authenticated && this.client.tr && !this.client.tr.closed) {
+            return true;
+        }
+        var o = this.cfg;
+        var host = ..string.trim(tostring(o.host : ""));
+        if(#host == 0) return false, "missing SSH host";
+        var cli = ..ssh.client();
+        var monOpts = {};
+        for(k, v in o) monOpts[k] = v;
+        if(!monOpts.timeout) monOpts.timeout = 8000;
+        var connectCfg = ..ditterm.sshSession.buildConnectConfig(monOpts, null, true);
+        var ok, err = cli.connect(connectCfg);
+        if(!ok) return false, err : "monitor SSH connect failed";
+        this.client = cli;
+        return true;
+    };
+
+    sample = function() {
+        var ok, err = this.ensureConnected();
+        if(!ok) return null, err;
+        var res, eerr = this.client.exec(METRICS_CMD);
+        if(!res) {
+            this.close();
+            return null, eerr : "monitor exec failed";
+        }
+        return parseMetricsOutput(res.stdout, this.prev);
+    };
+
+    close = function() {
+        if(this.client) {
+            try { this.client.close(); } catch(e) {}
+            this.client = null;
+        }
+    };
+}
+
+sshMonitor.parseMetricsOutput = parseMetricsOutput;

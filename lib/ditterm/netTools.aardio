@@ -1,0 +1,552 @@
+// DIT DitTerm Network & Ops Toolbox (F7.2-F7.6)
+// Built on icmp.ping, icmp.tracert, dns, inet.adapterInfo, wsock non-blocking batch scanner, Iphlpapi & crypto.
+
+import icmp.ping;
+import icmp.tracert;
+import dns;
+import inet.adapterInfo;
+import wsock;
+import base64;
+
+namespace ditterm.netTools;
+
+var _c = ..crypto;
+
+var WELL_KNOWN_PORTS = {
+    [21] = "FTP"; [22] = "SSH"; [23] = "Telnet"; [25] = "SMTP"; [53] = "DNS";
+    [80] = "HTTP"; [110] = "POP3"; [135] = "RPC"; [139] = "NetBIOS"; [143] = "IMAP";
+    [443] = "HTTPS"; [445] = "SMB"; [1433] = "MSSQL"; [1521] = "Oracle";
+    [3306] = "MySQL"; [3389] = "RDP"; [5432] = "PostgreSQL"; [5900] = "VNC";
+    [6379] = "Redis"; [8000] = "HTTP-Alt"; [8080] = "HTTP-Proxy"; [8443] = "HTTPS-Alt";
+    [9000] = "Portainer/PHP"; [27017] = "MongoDB";
+};
+
+var TCP_STATES = {
+    [1] = "CLOSED"; [2] = "LISTEN"; [3] = "SYN_SENT"; [4] = "SYN_RCVD";
+    [5] = "ESTABLISHED"; [6] = "FIN_WAIT1"; [7] = "FIN_WAIT2"; [8] = "CLOSE_WAIT";
+    [9] = "CLOSING"; [10] = "LAST_ACK"; [11] = "TIME_WAIT"; [12] = "DELETE_TCB";
+};
+
+// ---- 1. Ping (Real 1s-paced streaming & synchronous wrapper) ----
+var resolveHostIp = function(host) {
+    host = ..string.trim(tostring(host : ""));
+    if(#host == 0) return null, "请输入主机或 IP 地址";
+    if(..string.match(host, "^\d+\.\d+\.\d+\.\d+$")) return host;
+    var ip = ..wsock.getIp(host);
+    if(!ip || #ip == 0) return null, "无法解析主机名: " ++ host;
+    return ip;
+};
+
+class pingStream {
+    ctor(host, count, timeoutMs, intervalMs) {
+        this.host = ..string.trim(tostring(host : ""));
+        var cnt = (count !== null) ? tonumber(count) : 4;
+        if(cnt === null || cnt < 0) cnt = 4;
+        if(cnt > 100) cnt = 100;
+        this.count = cnt; // 0 = continuous until stopped
+        this.timeoutMs = (timeoutMs !== null && tonumber(timeoutMs) > 0) ? tonumber(timeoutMs) : 1500;
+        var iv = (intervalMs !== null) ? tonumber(intervalMs) : 1000;
+        if(iv === null || iv < 0) iv = 1000;
+        if(iv > 10000) iv = 10000;
+        this.intervalMs = iv;
+
+        this.resolvedIp = "";
+        this.pinger = null;
+        this.started = false;
+        this.closed = false;
+        this.seq = 0;
+        this.recv = 0;
+        this.minMs = 999999;
+        this.maxMs = 0;
+        this.sumMs = 0;
+        this.nextAt = 0;
+    };
+
+    start = function() {
+        var ip, err = resolveHostIp(this.host);
+        if(!ip) return false, err;
+        this.resolvedIp = ip;
+        this.pinger = ..icmp.ping();
+        this.pinger.timeout = this.timeoutMs;
+        this.started = true;
+        this.nextAt = 0;
+        return true, ip;
+    };
+
+    getSummary = function() {
+        var sent = this.seq;
+        var loss = (sent > 0) ? ..math.round((sent - this.recv) * 100.0 / sent, 1) : 0;
+        return {
+            host = this.host;
+            resolvedIp = this.resolvedIp;
+            sent = sent;
+            recv = this.recv;
+            lossPct = loss;
+            minMs = (this.recv > 0) ? this.minMs : 0;
+            avgMs = (this.recv > 0) ? ..math.round(this.sumMs / this.recv, 1) : 0;
+            maxMs = this.maxMs;
+        };
+    };
+
+    step = function(nowTick) {
+        if(!this.started || this.closed || !this.pinger) return null;
+        var now = nowTick : ..time.tick();
+        if(this.seq > 0 && now < this.nextAt) return null;
+
+        var ret = this.pinger.perform(this.resolvedIp);
+        var er = this.pinger.echoReply;
+        var ok = (ret && ret > 0 && er && er.status == 0);
+        var rtt = er ? (er.roundTripTime : 0) : 0;
+        var ttl = (er && er.options) ? (er.options.ttl : 0) : 0;
+        var st = er ? (er.status : -1) : -1;
+
+        this.seq += 1;
+        if(ok) {
+            this.recv += 1;
+            if(rtt < this.minMs) this.minMs = rtt;
+            if(rtt > this.maxMs) this.maxMs = rtt;
+            this.sumMs += rtt;
+        }
+        this.nextAt = ..time.tick() + this.intervalMs;
+
+        var reply = {
+            seq = this.seq;
+            ip = this.resolvedIp;
+            ok = ok ? true : false;
+            rtt = rtt;
+            ttl = ttl;
+            status = st;
+        };
+        var done = (this.count > 0 && this.seq >= this.count);
+        var summary = this.getSummary();
+        if(done) this.close();
+        return { reply = reply; done = done; summary = summary };
+    };
+
+    close = function() {
+        if(this.closed) return;
+        this.closed = true;
+        if(this.pinger) {
+            try { this.pinger.close(); } catch(e) {}
+            this.pinger = null;
+        }
+    };
+}
+
+ping = function(host, count, timeoutMs, intervalMs) {
+    var st = pingStream(host, (count !== null) ? count : 4, timeoutMs, intervalMs);
+    var okInit, errInit = st.start();
+    if(!okInit) return null, errInit;
+    var hops = {};
+    var summary = st.getSummary();
+    while(!st.closed) {
+        var ev = st.step(..time.tick());
+        if(ev) {
+            ..table.push(hops, ev.reply);
+            summary = ev.summary;
+            if(ev.done) break;
+        } else {
+            ..aio.poll(20);
+        }
+    }
+    st.close();
+    summary.replies = hops;
+    return summary;
+};
+
+// ---- 2. Traceroute ----
+tracert = function(host, maxHops, timeoutMs) {
+    host = ..string.trim(tostring(host : ""));
+    if(#host == 0) return null, "请输入目标主机或 IP";
+    maxHops = tonumber(maxHops) : 20;
+    if(maxHops < 1) maxHops = 1;
+    if(maxHops > 32) maxHops = 32;
+
+    var tr = ..icmp.tracert();
+    tr.maxHops = maxHops;
+    tr.timeout = tonumber(timeoutMs) : 1200;
+
+    var targetIp = tr.resolve(host);
+    if(!targetIp) {
+        tr.close();
+        return null, "无法解析目标主机: " ++ host;
+    }
+
+    var hops = {};
+    for(t = 1; maxHops; 1) {
+        var h = tr.hop(targetIp, t);
+        var hopIp = (h.timeout) ? "*" : tostring(h.ip : "*");
+        ..table.push(hops, {
+            ttl = t;
+            ip = hopIp;
+            rtt = h.timeout ? null : (h.roundTripTime : 0);
+            success = !!h.success;
+            timeout = !!h.timeout;
+            expired = !!h.expired;
+        });
+        // Pump AIO briefly between hops so gateway & active terminals stay responsive
+        if(..aio && ..aio.poll) try { ..aio.poll(0); } catch(e) {}
+        if(h.success) break;
+    }
+    tr.close();
+
+    return {
+        host = host;
+        targetIp = targetIp;
+        hops = hops;
+    };
+};
+
+// ---- 3. DNS Query (Do53 / DoT / DoH) ----
+dnsQuery = function(domain, qtype, server, allowInsecure) {
+    domain = ..string.trim(tostring(domain : ""));
+    if(#domain == 0) return null, "请输入要查询的域名";
+    qtype = ..string.upper(..string.trim(tostring(qtype : "A")));
+    server = ..string.trim(tostring(server : "udp://223.5.5.5:53"));
+
+    var t0 = ..time.tick();
+    // DT-08: Enable strict TLS certificate verification by default for DoT / DoH
+    var dc = ..dns.client({
+        server = server;
+        timeout = 4000;
+        useCache = false;
+        verify = (allowInsecure === true) ? false : true;
+    });
+    var resp, err = dc.query(domain, qtype);
+    var elapsed = ..time.tick() - t0;
+    if(!resp) return null, tostring(err : "DNS 查询失败");
+
+    var answers = {};
+    var rawAns = resp.answers : {};
+    for(i = 1; #rawAns; 1) {
+        var a = rawAns[i];
+        ..table.push(answers, {
+            name = a.name : domain;
+            type = a.typeName : ..dns.message.typeName(a.type) : qtype;
+            ttl = a.ttl : 0;
+            data = tostring(a.data : "");
+        });
+    }
+    return {
+        domain = domain;
+        qtype = qtype;
+        server = server;
+        elapsedMs = elapsed;
+        rcode = resp.rcode : 0;
+        answers = answers;
+    };
+};
+
+// ---- 4. Non-Blocking Batch TCP Port & CIDR Scanner ----
+var parsePortSpec = function(spec) {
+    var s = ..string.trim(tostring(spec : ""));
+    if(#s == 0) return { 21; 22; 23; 25; 53; 80; 135; 139; 443; 445; 1433; 3306; 3389; 5432; 5900; 6379; 8080; 8443; 27017 };
+    var seen = {};
+    var out = {};
+    for tok in ..string.gmatch(s, "[^,\s]+") {
+        var a, b = ..string.match(tok, "^(\d+)-(\d+)$");
+        if(a && b) {
+            var p1 = tonumber(a);
+            var p2 = tonumber(b);
+            if(p1 < 1) p1 = 1;
+            if(p2 > 65535) p2 = 65535;
+            for(p = p1; p2; 1) {
+                if(!seen[p]) { seen[p] = true; ..table.push(out, p); }
+                if(#out >= 512) break;
+            }
+        } else {
+            var p = tonumber(tok);
+            if(p && p >= 1 && p <= 65535 && !seen[p]) {
+                seen[p] = true;
+                ..table.push(out, p);
+            }
+        }
+        if(#out >= 512) break;
+    }
+    return out;
+};
+
+var isValidIpv4 = function(ipStr) {
+    var a, b, c, d = ..string.match(ipStr, "^(\d+)\.(\d+)\.(\d+)\.(\d+)$");
+    if(!a) return false;
+    var n1, n2, n3, n4 = tonumber(a), tonumber(b), tonumber(c), tonumber(d);
+    if(n1 === null || n2 === null || n3 === null || n4 === null) return false;
+    return (n1 <= 255 && n2 <= 255 && n3 <= 255 && n4 <= 255), n1, n2, n3, n4;
+};
+
+var expandTargets = function(targetSpec) {
+    var s = ..string.trim(tostring(targetSpec : ""));
+    var baseIp, prefix = ..string.match(s, "^(\d+\.\d+\.\d+\.\d+)/(\d+)$");
+    if(baseIp && prefix) {
+        var validIp, n1, n2, n3, n4 = isValidIpv4(baseIp);
+        if(!validIp) return null, "无效的 IPv4 地址: " ++ baseIp;
+        var bits = tonumber(prefix);
+        if(bits < 24 || bits > 32) return null, "网段扫描当前支持 /24 ~ /32（最多 254 主机）";
+        var ipNum = (n1 << 24) | (n2 << 16) | (n3 << 8) | n4;
+        var hostBits = 32 - bits;
+        var count = (1 << hostBits);
+        var mask = (~((1 << hostBits) - 1)) & 0xFFFFFFFF;
+        var netBase = ipNum & mask;
+        var ips = {};
+        if(bits == 32) {
+            ..table.push(ips, baseIp);
+        } else {
+            for(i = 1; count - 2; 1) {
+                var h = netBase + i;
+                ..table.push(ips, ..string.format("%d.%d.%d.%d", (h >>> 24) & 0xFF, (h >>> 16) & 0xFF, (h >>> 8) & 0xFF, h & 0xFF));
+            }
+        }
+        return ips;
+    }
+
+    if(..string.match(s, "^\d+\.\d+\.\d+\.\d+$")) {
+        if(!isValidIpv4(s)) return null, "无效的 IPv4 地址: " ++ s;
+        return { s };
+    }
+    var resolved = ..wsock.getIp(s);
+    if(!resolved) return null, "无法解析目标主机: " ++ s;
+    return { resolved };
+};
+
+// Probe a batch of { ip, port } targets concurrently using Winsock non-blocking connect + select
+var probeBatch = function(pairs, timeoutMs) {
+    var openHits = {};
+    if(!pairs || #pairs == 0) return openHits;
+    ..wsock.open();
+
+    var idx = 1;
+    var total = #pairs;
+    while(idx <= total) {
+        var batchEnd = idx + 63; // FD_SETSIZE max 64 per select()
+        if(batchEnd > total) batchEnd = total;
+        var pending = {};
+        var writeSet = ..wsock.fd_set();
+
+        for(i = idx; batchEnd; 1) {
+            var item = pairs[i];
+            var sock = ..wsock.socket(2/*AF_INET*/, 1/*SOCK_STREAM*/, 6/*IPPROTO_TCP*/);
+            if(!..wsock.isInvalidSocket(sock)) {
+                ..wsock.ioctlsocket(sock, 0x8004667E/*FIONBIO*/, 1);
+                var sin = ..wsock.sockaddr_in(item.ip, item.port);
+                if(sin) {
+                    var rc = ..wsock.connect(sock, sin, ..raw.sizeof(sin));
+                    if(rc == 0) {
+                        ..table.push(openHits, item);
+                        ..wsock.closesocket(sock);
+                    } else {
+                        var werr = ..wsock.WSAGetLastError();
+                        if(werr == 10035/*WSAEWOULDBLOCK*/ || werr == 10036/*WSAEINPROGRESS*/) {
+                            writeSet.set(sock);
+                            ..table.push(pending, { sock = sock; item = item });
+                        } else {
+                            ..wsock.closesocket(sock);
+                        }
+                    }
+                } else {
+                    ..wsock.closesocket(sock);
+                }
+            }
+        }
+
+        if(#pending > 0) {
+            var sec = ..math.floor(timeoutMs / 1000);
+            var usec = (timeoutMs % 1000) * 1000;
+            var sel = ..wsock.select(0, null, writeSet, null, sec, usec);
+            if(sel > 0) {
+                for(j = 1; #pending; 1) {
+                    var p = pending[j];
+                    if(..wsock.WSAFDIsSet(p.sock, writeSet) != 0) {
+                        // Verify SO_ERROR == 0
+                        var rcOpt, soErr = ..wsock.getsockoptByInt(p.sock, 0xFFFF/*SOL_SOCKET*/, 0x1007/*SO_ERROR*/, 0, 4);
+                        if(rcOpt == 0 && soErr == 0) {
+                            ..table.push(openHits, p.item);
+                        }
+                    }
+                }
+            }
+            for(j = 1; #pending; 1) {
+                ..wsock.closesocket(pending[j].sock);
+            }
+        }
+
+        // Keep gateway AIO responsive across multi-batch CIDR scans
+        if(..aio && ..aio.poll) try { ..aio.poll(0); } catch(e) {}
+        idx = batchEnd + 1;
+    }
+    ..wsock.close();
+    return openHits;
+};
+
+scanPorts = function(targetSpec, portsSpec, timeoutMs) {
+    var ips, err = expandTargets(targetSpec);
+    if(!ips) return null, err;
+    var ports = parsePortSpec(portsSpec);
+    if(#ports == 0) return null, "请指定有效端口或范围";
+
+    timeoutMs = tonumber(timeoutMs) : 450;
+    if(timeoutMs < 100) timeoutMs = 100;
+    if(timeoutMs > 3000) timeoutMs = 3000;
+
+    // Limit CIDR multi-host scan ports so total probes stay responsive (<1500)
+    if(#ips > 1 && #ports > 10) {
+        var trimmed = {};
+        for(i = 1; 8; 1) ..table.push(trimmed, ports[i]);
+        ports = trimmed;
+    }
+
+    var pairs = {};
+    for(i = 1; #ips; 1) {
+        for(j = 1; #ports; 1) {
+            ..table.push(pairs, { ip = ips[i]; port = ports[j] });
+        }
+    }
+
+    var t0 = ..time.tick();
+    var hits = probeBatch(pairs, timeoutMs);
+    var elapsed = ..time.tick() - t0;
+
+    var results = {};
+    for(i = 1; #hits; 1) {
+        var h = hits[i];
+        ..table.push(results, {
+            ip = h.ip;
+            port = h.port;
+            service = WELL_KNOWN_PORTS[h.port] : "";
+        });
+    }
+
+    return {
+        target = targetSpec;
+        hostCount = #ips;
+        portCount = #ports;
+        probeCount = #pairs;
+        elapsedMs = elapsed;
+        openPorts = results;
+    };
+};
+
+// ---- 5. Local Network Adapters & Listening Ports ----
+localAdapters = function() {
+    var list = {};
+    for adpt in ..inet.adapterInfo.each() {
+        var ips = {};
+        for addr, str in adpt.eachUnicastAddress() {
+            if(str && #str > 0) ..table.push(ips, str);
+        }
+        ..table.push(list, {
+            name = tostring(adpt.netConnectionId : "");
+            description = tostring(adpt.description : "");
+            up = !!adpt.operStatusUp;
+            mac = tostring(adpt.mac : "");
+            mtu = adpt.mtu : 0;
+            ips = ips;
+        });
+    }
+    return list;
+};
+
+localPorts = function(listenOnly) {
+    var iph = ..raw.loadDll("Iphlpapi.dll");
+    var apiTcp = iph.api("GetExtendedTcpTable", "INT(pointer tbl, INT& sz, bool order, INT af, INT tblClass, INT res)");
+    var apiUdp = iph.api("GetExtendedUdpTable", "INT(pointer tbl, INT& sz, bool order, INT af, INT tblClass, INT res)");
+    var out = {};
+
+    // TCP IPv4
+    var _, needTcp = apiTcp(null, 0, true, 2/*AF_INET*/, 5/*TCP_TABLE_OWNER_PID_ALL*/, 0);
+    if(needTcp && needTcp > 4) {
+        var buf = ..raw.buffer(needTcp);
+        var rc = apiTcp(buf, needTcp, true, 2, 5, 0);
+        if(rc == 0) {
+            var ptr = ..raw.toPointer(buf);
+            var cnt = ..raw.convert(ptr, { INT n }).n;
+            var limit = (cnt < 300) ? cnt : 300;
+            for(i = 0; limit - 1; 1) {
+                var row = ..raw.convert(topointer(tonumber(ptr) + 4 + i * 24), {
+                    INT state; INT lAddr; INT lPort; INT rAddr; INT rPort; INT pid;
+                });
+                if(listenOnly && row.state != 2) continue;
+                ..table.push(out, {
+                    proto = "TCP";
+                    localIp = tostring(..wsock.inet_ntoa(row.lAddr) : "0.0.0.0");
+                    localPort = ..wsock.ntohs(row.lPort & 0xFFFF);
+                    remoteIp = tostring(..wsock.inet_ntoa(row.rAddr) : "0.0.0.0");
+                    remotePort = (row.state == 2) ? 0 : ..wsock.ntohs(row.rPort & 0xFFFF);
+                    state = TCP_STATES[row.state] : tostring(row.state);
+                    pid = row.pid;
+                });
+            }
+        }
+    }
+
+    // UDP IPv4
+    var _, needUdp = apiUdp(null, 0, true, 2/*AF_INET*/, 1/*UDP_TABLE_OWNER_PID*/, 0);
+    if(needUdp && needUdp > 4) {
+        var buf = ..raw.buffer(needUdp);
+        var rc = apiUdp(buf, needUdp, true, 2, 1, 0);
+        if(rc == 0) {
+            var ptr = ..raw.toPointer(buf);
+            var cnt = ..raw.convert(ptr, { INT n }).n;
+            var limit = (cnt < 200) ? cnt : 200;
+            for(i = 0; limit - 1; 1) {
+                var row = ..raw.convert(topointer(tonumber(ptr) + 4 + i * 12), {
+                    INT lAddr; INT lPort; INT pid;
+                });
+                ..table.push(out, {
+                    proto = "UDP";
+                    localIp = tostring(..wsock.inet_ntoa(row.lAddr) : "0.0.0.0");
+                    localPort = ..wsock.ntohs(row.lPort & 0xFFFF);
+                    remoteIp = "*";
+                    remotePort = 0;
+                    state = "LISTEN";
+                    pid = row.pid;
+                });
+            }
+        }
+    }
+
+    return out;
+};
+
+// ---- 6. Hash / Codec / Password Generator ----
+var toHex = function(bin) {
+    return ..string.hex(bin : "");
+};
+
+cryptoToolkit = function(op, input, optLen) {
+    input = tostring(input : "");
+    if(op == "hash") {
+        return {
+            md5 = toHex(_c.md5(input));
+            sha1 = toHex(_c.sha1(input));
+            sha256 = toHex(_c.sha256(input));
+            sha512 = toHex(_c.sha512(input));
+            b64Encode = ..base64.encode(input, 0);
+        };
+    }
+    if(op == "b64dec") {
+        var dec = ..base64.decode(input);
+        return { output = dec ? tostring(dec) : "" };
+    }
+    if(op == "genpass") {
+        var len = tonumber(optLen) : 20;
+        if(len < 8) len = 8;
+        if(len > 64) len = 64;
+        var charset = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*_-+=";
+        var clen = #charset;
+        var maxUnbiased = 256 - (256 % clen); // Rejection sampling threshold eliminates modulo bias
+        var chars = {};
+        while(#chars < len) {
+            var rnd = _c.randomBytes(len * 2);
+            for(i = 1; #rnd; 1) {
+                var b = rnd[i] & 0xFF;
+                if(b < maxUnbiased) {
+                    var idx = (b % clen) + 1;
+                    ..table.push(chars, ..string.slice(charset, idx, idx));
+                    if(#chars >= len) break;
+                }
+            }
+        }
+        return { password = ..string.join(chars, "") };
+    }
+    return null, "unknown crypto op";
+};
